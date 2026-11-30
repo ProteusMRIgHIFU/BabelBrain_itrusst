@@ -11,10 +11,9 @@ import matplotlib.pyplot as plt
 import shutil
 
 # ## Additions to path
-# We add the paths to BabelBrain
-
-sys.path.append('/Users/spichardo/Documents/GitHub/BabelBrain')
-sys.path.append('/Users/spichardo/Documents/GitHub/BabelBrain/BabelBrain')
+# We add the paths to BabelBrain (see babelbrain_path.py for how the clone is located)
+import babelbrain_path
+BABELBRAIN_DIR = babelbrain_path.setup()
 
 from BabelBrain.CalculateMaskProcess import CalculateMaskProcess
 from TranscranialModeling.babel_integration.babel_integration_helpers import GetSmallestSOS
