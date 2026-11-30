@@ -1,3 +1,34 @@
+'''
+Sensitivity analysis of BabelBrain acoustic and thermal outputs to tissue properties.
+
+The benchmark drives BabelBrain's own Step 2 (acoustic, ``CalculateFieldProcess``) and
+Step 3 (thermal, ``CalculateThermalProcess``) workers, without the GUI. It uses
+BabelBrain's "benchmark test file" mode: instead of a segmented skull from
+CT/ZTE/PETRA, an HDF5 file (``BENCH_INPUT.h5``) provides a synthetic material map
+plus a list of materials with their acoustic and thermal properties. When BabelBrain
+gets ``BenchmarkTestFile``:
+
+* Step 2 (``TranscranialModeling/.../babel_integration_base.py``) replaces its
+  material list with ``Materials``, replaces the FDTD material map with
+  ``MaterialMap`` (the shapes must match exactly), uses ``QCorrArr`` = 1, computes the
+  spatial step from the smallest speed of sound in ``Materials``, and fixes the
+  Rayleigh source radius to 35 mm.
+* Step 3 (``ThermalModeling/CalculateTemperatureEffects.py``) takes ``SpecificHeat``,
+  ``Conductivity``, ``Perfusion`` and ``Absorption`` from ``Materials``. It treats
+  the last material as "brain" and uses ``TestType`` to choose what counts as
+  "skull" and which monitoring points to record.
+
+Step 1 (domain generation) is not run. ``RunMaskGeneration`` writes a placeholder
+``*_BabelViscoInput.nii.gz`` that is just good enough for Step 2 to place the
+transducer and build a domain, whose material map is then overwritten by the
+benchmark map.
+
+Workflow per tested property value (see ``BENCHMARKS``):
+    ``BenchmarkDomain`` -> ``BENCH_INPUT.h5`` -> ``ALL_SIM`` (placeholder mask ->
+    acoustic -> thermal) -> thermal ``.h5`` moved to
+    ``<BasesDir>/Benchmark<N>_<InFix>_<PPW>PPW/``
+then ``BENCHMARKS.GenerateReportsBenchmark`` builds the tornado-style plots and tables.
+'''
 import numpy as np
 import pandas as pd
 import sys
@@ -28,6 +59,10 @@ from skimage.measure import label, regionprops, regionprops_table
 # ## Function to generate input files from trajectories
 # It calls the same code as in the BabelBrain's GUI step 1
 
+#: FDTD domain size (voxels, excluding PML) that BabelBrain produces for this
+#: transducer/target setup at each PPW. The benchmark material maps must have this
+#: exact shape (plus PML), because BabelBrain asserts that its own map and the
+#: benchmark map match.
 _DomainSizes ={6:(141,141,253),9:(213, 213, 381)}
 
 def RunMaskGeneration(BasePath,
@@ -37,7 +72,45 @@ def RunMaskGeneration(BasePath,
                       DepthFromSkin=30.0, #in mm
                       TxSystem='Single',
                       AllMaterial=[]):
-    
+    '''
+    Write a placeholder Step 1 output (``*_BabelViscoInput.nii.gz``) for a benchmark run.
+
+    Takes the place of BabelBrain's Step 1 (``CalculateMaskProcess``). Step 2 only
+    needs this mask to find the skin entry and the target and to size the domain.
+    The real tissue layout comes later from the benchmark file. The mask is a block
+    of label 1 (soft tissue) twice the size of ``_DomainSizes[BasePPW]``, with one
+    voxel of label 5 (BabelBrain's target label) on the central axis at
+    ``DepthFromSkin`` below the top face. The z axis is flipped to match
+    BabelBrain's convention.
+
+    The voxel size uses the same rule as BabelBrain: smallest speed of sound /
+    ``Frequency`` / ``BasePPW``. If ``AllMaterial`` is given, the smallest
+    longitudinal or (non-zero) shear speed of sound in it is used, which mirrors
+    ``CreateSimConditions`` in benchmark mode. Otherwise BabelBrain's
+    ``GetSmallestSOS`` default is used.
+
+    Parameters
+    ----------
+    BasePath : str
+        Output folder (the same folder used later as the "subject" folder in Step 2).
+    ID : str
+        Subject/run identifier used as the file name prefix.
+    Frequency : float
+        Ultrasound frequency in Hz.
+    BasePPW : int
+        Points per wavelength (6 or 9; a key of ``_DomainSizes``).
+    DepthFromSkin : float
+        Target depth below the top of the mask, in mm.
+    TxSystem : str
+        BabelBrain transducer name, only used in the file name.
+    AllMaterial : list of dict
+        The benchmark ``Materials`` list (needs ``LongSoS`` and ``ShearSoS`` in m/s).
+
+    Output
+    ------
+    ``<BasePath>/<ID>_<TxSystem>_<f>kHz_<PPW>PPW_BabelViscoInput.nii.gz``
+    '''
+
 
     sz=np.array(_DomainSizes[BasePPW])*2 #we just double the size as initial empty mask
     if len(AllMaterial)==0:
@@ -70,8 +143,16 @@ def RunMaskGeneration(BasePath,
 # ## Function to run transcranial ultrasound modelling
 
 def DistanceOutPlaneToFocus(FocalLength,Diameter):
+    '''
+    Distance on the axis from a spherical cap's exit plane (its rim) to its focus.
+
+    For a spherically focused transducer with radius of curvature ``FocalLength``
+    and aperture ``Diameter``, this is sqrt(F**2 - (D/2)**2). Units are the same as
+    the inputs (meters in this module). For the 64 mm / 64 mm transducer used in the
+    benchmarks this is about 55.4 mm.
+    '''
     return np.sqrt(FocalLength**2-(Diameter/2)**2)
-    
+
 def RunAcousticSimSingle(T1W,
                   ID,
                   TxSystem='Single',
@@ -86,7 +167,64 @@ def RunAcousticSimSingle(T1W,
                   bUseCT = False,
                   bForceHomogenousMedium=False,
                   BenchmarkTestFile=''):
+    '''
+    Run BabelBrain Step 2 (water-only and "transcranial" FDTD fields) for a single-element transducer.
 
+    Does what the GUI's Step 2 does for the "Single" transducer
+    (``geometry_type='simple_focused'``) by calling ``CalculateFieldProcess`` in a
+    child process and relaying its log messages to stdout. The function:
+
+    1. Reads the Step 1 mask written by ``RunMaskGeneration`` and finds the target
+       (label 5) and the skin entry on the same line of sight.
+    2. Sets ``TxMechanicalAdjustmentZ`` so the geometric focus lands on the target:
+       (distance from exit plane to focus) - (skin-to-target distance) +
+       ``TxAdjustmentZ``. X/Y adjustments are zero.
+    3. Starts ``CalculateFieldProcess(queue, [ID_TxSystem], TxSystem, **kargs)``.
+
+    When ``BenchmarkTestFile`` is set, BabelBrain swaps in the benchmark materials and
+    material map (see the module docstring). The output is
+    ``<ID>_Single_<f>kHz_<PPW>PPW_Foc<F>_Diam<D>_DataForSim.h5`` in the same folder
+    as ``T1W``.
+
+    Parameters
+    ----------
+    T1W : str
+        Path to a T1W image. Only its folder is used: that folder is where outputs
+        go, and its name becomes BabelBrain's subject ``ID``. The file does not need
+        to exist.
+    ID : str
+        Prefix of the Step 1 mask (``RunMaskGeneration``) and of the output files.
+    TxSystem : str
+        BabelBrain transducer name. Only ``'Single'`` is supported here (the mask
+        file name is hardcoded with ``_Single_``).
+    deviceName : str
+        GPU device name, matched as a substring by BabelViscoFDTD (e.g. ``'M3'``).
+    Aperture, FocalLength : float
+        Transducer diameter and radius of curvature, in m.
+    Frequency : float
+        Frequency in Hz.
+    PPW : int
+        Points per wavelength.
+    COMPUTING_BACKEND : int
+        1 CUDA, 2 OpenCL, 3 Metal, 4 MLX.
+    zLengthBeyonFocalPointWhenNarrow : float
+        How far (m) the domain extends past the focus. This sets the domain length
+        and has to agree with ``_DomainSizes``.
+    TxAdjustmentZ : float
+        Extra axial offset (m) added to the computed mechanical adjustment.
+    bUseCT : bool
+        Passed through to BabelBrain; always False for benchmarks.
+    bForceHomogenousMedium : bool
+        BabelBrain test mode that fills the domain with one material (not used with
+        a benchmark file).
+    BenchmarkTestFile : str
+        Path to the ``BENCH_INPUT.h5`` written by ``BenchmarkDomain.SaveBenchmark``.
+
+    Raises
+    ------
+    RuntimeError
+        If the worker reports ``--Babel-Brain-Low-Error``.
+    '''
 
     basedir,pID=os.path.split(os.path.split(T1W)[0])
     
@@ -197,10 +335,58 @@ def RunThermalSim(case,
                   bRefocus = False,
                   BenchmarkTestFile=''):
     '''
-    Define AllDC_PRF_Duration as a list of dictionaries such as
-    AllDC_PRF_Duration=[]
-    entry={'DC':0.3,'PRF':10.0,'Duration':40.0,'DurationOff':40.0}
-    AllDC_PRF_Duration.append(entry)
+    Run BabelBrain Step 3 (BHTE thermal simulation) on a Step 2 result.
+
+    Does what the GUI's Step 3 does by calling ``CalculateThermalProcess`` in a child
+    process. Every timing regime in ``AllDC_PRF_Duration`` is simulated at
+    ``BaseIsppa``. Because the bioheat equation is linear in the heat source, results
+    can later be rescaled to any other intensity (``BENCHMARKS.AnalysisBenchMark``
+    does this).
+
+    When ``BenchmarkTestFile`` is set, thermal properties (``SpecificHeat``,
+    ``Conductivity``, ``Perfusion``, ``Absorption`` as a fraction of attenuation) come
+    from the benchmark ``Materials``. "Brain" is the last material, and the skull
+    selection and monitoring points depend on ``TestType``:
+    1 -> one point (max in brain); 2 -> brain max and skull (material 1) max.
+
+    Parameters
+    ----------
+    case : str
+        Path to the Step 2 ``*_DataForSim.h5`` file.
+    AllDC_PRF_Duration : list of dict
+        Sonication regimes. Each entry needs ``DC`` (duty cycle 0-1), ``PRF`` (Hz),
+        ``Duration`` and ``DurationOff`` (s), ``Repetitions``,
+        ``NumberGroupedSonications`` and ``PauseBetweenGroupedSonications`` (s), e.g.
+        ``{'DC':0.1,'PRF':5.0,'Duration':80.0,'DurationOff':80.0,'Repetitions':1,
+        'NumberGroupedSonications':1,'PauseBetweenGroupedSonications':0.0}``.
+    TxSystem : str
+        BabelBrain transducer name. It decides which pressure map is used
+        (``p_amp`` or ``p_amp_refocus``).
+    deviceName : str
+        GPU device name (substring match).
+    Frequency : float
+        Frequency in Hz.
+    COMPUTING_BACKEND : int
+        1 CUDA, 2 OpenCL, 3 Metal, 4 MLX.
+    BaseIsppa : float
+        Isppa (W/cm^2) used for the simulation. In BabelBrain this is the water-only
+        (free field) intensity at the focus.
+    bForceNoAbsorptionSkullScalp : bool
+        In normal (segmented) mode, sets absorption in scalp and skull to zero. It has
+        no effect in benchmark mode, where absorption comes from the benchmark file.
+    bRefocus : bool
+        Use the refocused field (phased arrays only).
+    BenchmarkTestFile : str
+        Path to ``BENCH_INPUT.h5``.
+
+    Output
+    ------
+    One ``.h5`` per regime, named by BabelBrain's ``GetThermalOutName``, next to ``case``.
+
+    Raises
+    ------
+    RuntimeError
+        If the worker reports ``--Babel-Brain-Low-Error``.
     '''
 
     kargs={}
@@ -266,6 +452,31 @@ def RunThermalSim(case,
         raise RuntimeError("Error when running thermal simulation!!")
 
 def CalcVolumetricMetrics(Data,voxelsize):
+    '''
+    Size and position of the -6 dB (half-max) focal volume of a 3D map.
+
+    Normalizes ``Data`` to its maximum and thresholds it at 0.5. If there are
+    several connected regions, the largest is kept. The region is then described by
+    its centroid, volume and the axes of its equivalent ellipsoid (from
+    second-order central moments; see ``ellipsoid_axis_lengths``).
+
+    Note: half of the maximum is -6 dB for a pressure map, but -3 dB for an intensity
+    map.
+
+    Parameters
+    ----------
+    Data : ndarray (3D)
+        Field to analyze (e.g. ``p_map``).
+    voxelsize : array-like of 3 floats
+        Voxel size per axis. Outputs use the same unit.
+
+    Returns
+    -------
+    dict
+        ``centroid`` (3,), ``volume``, ``long_axis``, ``minor_axis_1``, ``minor_axis_2``.
+        Each axis is scaled by the voxel size of the array axis at the same index,
+        which is exact only for isotropic voxels.
+    '''
     DataN=Data/Data.max()
     label_img=label(DataN>=0.5)
     props = regionprops(label_img)#, properties=('centroid',   'area', 'moments_central','axis_major_length','axis_minor_length'))
@@ -291,6 +502,10 @@ def CalcVolumetricMetrics(Data,voxelsize):
 def ellipsoid_axis_lengths(central_moments):
     """Compute ellipsoid major, intermediate and minor axis length.
 
+    Adapted from scikit-image's ``regionprops`` (``axis_major_length`` for 3D):
+    full axis lengths of the solid ellipsoid with the same second moments as the
+    region, in voxel units.
+
     Parameters
     ----------
     central_moments : ndarray
@@ -315,6 +530,50 @@ def ellipsoid_axis_lengths(central_moments):
 
 
 class ALL_SIM(object):
+    '''
+    One run of the BabelBrain pipeline (placeholder Step 1 -> Step 2 -> Step 3) on a benchmark domain.
+
+    Holds the settings that the three module-level runners share and works out the
+    BabelBrain output file names. All intermediate files go to ``BasePath``. Each
+    benchmark case reuses the same ``ID`` and folder, so each run overwrites the
+    previous one. ``BENCHMARKS`` moves the thermal result out after each run.
+
+    Parameters
+    ----------
+    ID : str
+        Run identifier, used as the file name prefix.
+    BasePath : str
+        Working folder for BabelBrain inputs and outputs.
+    T1W : str
+        Placeholder T1W path inside ``BasePath``. Only its folder is used
+        (see ``RunAcousticSimSingle``).
+    ComputingDevice : str
+        GPU device name (substring match, e.g. ``'M3'``).
+    COMPUTING_BACKEND : int
+        1 CUDA, 2 OpenCL, 3 Metal, 4 MLX.
+    Frequency : float
+        Frequency in Hz.
+    PPW : int
+        Points per wavelength (a key of ``_DomainSizes``).
+    TX : dict
+        Transducer settings passed as keyword arguments to ``RunAcousticSimSingle``:
+        ``TxSystem`` (``'Single'``), ``Aperture`` and ``FocalLength`` (m).
+    zLengthBeyonFocalPointWhenNarrow : float
+        How far (m) the domain extends past the focus.
+    BaseIsppa : float
+        Isppa (W/cm^2) for the thermal simulation.
+    AllDC_PRF_Duration : list of dict
+        Sonication regimes (see ``RunThermalSim``).
+    BenchmarkTestFile : str
+        Path to ``BENCH_INPUT.h5``.
+    DepthFromSkin : float
+        Target depth (mm) in the placeholder mask.
+
+    Attributes
+    ----------
+    CSVFile : str
+        CSV name BabelBrain would use for the first regime (currently not used).
+    '''
     def __init__(self,
                  ID,
                  BasePath,
@@ -368,6 +627,14 @@ class ALL_SIM(object):
         self.CSVFile=newfn
 
     def RUN_ALL_DOMAIN_GENERATION(self,bForceRecalc=False):
+        '''
+        Step 1 replacement: write the placeholder mask with ``RunMaskGeneration``.
+
+        The voxel size is based on the materials in ``BenchmarkTestFile``, so it
+        matches the spatial step BabelBrain will compute in Step 2.
+        ``bForceRecalc`` is accepted for symmetry with the other steps, but the mask
+        is always regenerated.
+        '''
         ID=self.ID
         InputBData=ReadFromH5py(self.BenchmarkTestFile)
         RunMaskGeneration(self.BasePath,
@@ -380,7 +647,15 @@ class ALL_SIM(object):
 
     def RUN_ALL_TUS(self,bForceHomogenousMedium=False,
                     bForceRecalc=False):
-   
+        '''
+        Step 2: run the acoustic simulation with ``RunAcousticSimSingle``.
+
+        Skips the run if the ``*_DataForSim.h5`` output already exists, unless
+        ``bForceRecalc`` is True. The benchmarks always pass True, because each case
+        reuses the same file name. Afterwards, the large ``*_FullElastic*.nii.gz``
+        and ``.stl`` byproducts are deleted from ``BasePath``.
+        '''
+
         if self.TX['TxSystem']=='Single':
             fn = os.path.join(self.BasePath,self.ID+'_Single_%ikHz_%iPPW_Foc%03.1f_Diam%03.1f_DataForSim.h5' \
                                         %(int(self.Frequency/1e3),
@@ -411,6 +686,18 @@ class ALL_SIM(object):
             os.remove(s)
 
     def RUN_ALL_THERMAL(self,bForceNoAbsorptionSkullScalp=True):
+        '''
+        Step 3: run the thermal simulation with ``RunThermalSim`` for every regime.
+
+        The thermal simulation always runs, even if outputs exist (they are
+        overwritten). Intermediate ``.mat`` and ``*AllCombinations*.h5`` files are
+        then deleted.
+
+        Returns
+        -------
+        dict
+            ``{ID: [thermal .h5 path per regime, in the order of AllDC_PRF_Duration]}``.
+        '''
         ALL_RESULTFiles={}
         
         if self.TX['TxSystem']=='Single':
@@ -454,6 +741,42 @@ class ALL_SIM(object):
         return ALL_RESULTFiles
 
 class BenchmarkDomain(object):
+    '''
+    Synthetic material map and material list for BabelBrain's benchmark-file mode.
+
+    The grid is sized to match exactly the domain BabelBrain builds for the
+    benchmark transducer at a given PPW (``_DomainSizes`` plus PML on each side),
+    because BabelBrain asserts that the shapes match before swapping in the map.
+    ``MaterialMap`` values index into ``Materials``.
+
+    Parameters
+    ----------
+    PPW : int
+        Points per wavelength (6 or 9).
+    PMLSize : int
+        PML thickness in voxels. It must match BabelBrain's PML (12).
+    SoS : float
+        Speed of sound (m/s) used for the spatial step: ``SoS/Frequency/PPW``.
+        Use the smallest speed of sound among the materials so it agrees with
+        BabelBrain.
+    Frequency : float
+        Frequency in Hz.
+
+    Attributes
+    ----------
+    MaterialMap : ndarray (uint32)
+        Material index per voxel (all water/0 until a ``CreateBenchmark*`` call).
+    xc, yc, zc : ndarray
+        Voxel coordinates (m). x/y are centered, and z = 0 at the inner edge of the
+        top PML.
+    SpatialStep : float
+        Voxel size (m).
+    Materials : list of dict
+        Set by ``CreateBenchmark*``.
+    TestType : int
+        Set by ``CreateBenchmark*``. It is read by BabelBrain's thermal step to pick
+        the brain/skull regions and monitoring points.
+    '''
     def __init__(self,PPW=6,
                  PMLSize=12,
                  SoS=1480.0,
@@ -484,6 +807,22 @@ class BenchmarkDomain(object):
                                         'LongAtt':5.0,
                                         'ShearSoS':0.0, #m/s
                                         'ShearAtt':0.0}): #Np/m
+            '''
+            Benchmark 1: a water layer over a semi-infinite soft-tissue (brain) slab.
+
+            Material 0 (water) fills the PML plus about 21.5 mm (30 - 8.5 mm)
+            below the top of the domain. Material 1 (brain) fills the rest. This
+            tests sensitivity to soft-tissue properties alone, with no skull.
+            ``TestType`` = 1, so BabelBrain's thermal step monitors the maximum
+            temperature in the brain (the last material).
+
+            Each material dict needs the acoustic keys ``Density`` (kg/m^3),
+            ``LongSoS``, ``ShearSoS`` (m/s), ``LongAtt``, ``ShearAtt`` (Np/m) and the
+            thermal keys ``SpecificHeat`` (J/kg/K), ``Conductivity`` (W/m/K),
+            ``Perfusion`` (mL/min/kg) and ``Absorption`` (fraction of ``LongAtt``
+            turned into heat). The defaults only include the acoustic keys, so in
+            practice you always pass full dicts (``BENCHMARKS`` does).
+            '''
             self.MaterialMap[:,:,:]=1
             #we place a water layer in the top spaced out from the source outplane of 21.4 mm. 
             #Source must have a focal length of 64 mm and a radius of 32 mm
@@ -514,7 +853,25 @@ class BenchmarkDomain(object):
                               radius1Sphere=75e-3,
                               radius2Sphere=68.5e-3,
                               DistanceOutPlane=27.5e-3):
-        
+        '''
+        Benchmark 2: a spherical skull shell over brain, in water.
+
+        Two concentric spheres sit on the beam axis. Their shared center is placed
+        so the outer surface touches z = ``DistanceOutPlane`` (measured from the
+        first plane of the domain, PML included).
+
+        * Material 0: water (outside ``radius1Sphere``).
+        * Material 1: skull (``BenchMarkMaterial2``), the shell between
+          ``radius2Sphere`` and ``radius1Sphere``. It is 6.5 mm thick with the
+          defaults.
+        * Material 2: brain (``BenchMarkMaterial1``), inside ``radius2Sphere``.
+
+        The brain is the last material, as BabelBrain's thermal step expects.
+        ``TestType`` = 2: the thermal step treats material 1 as skull and records
+        the maximum temperature in both brain and skull. Material dicts use the same
+        keys as in ``CreateBenchmark1``.
+        '''
+
         SpatialStep=self.SpatialStep
         xc=np.arange(self.N1)*SpatialStep
         yc=np.arange(self.N2)*SpatialStep
@@ -537,6 +894,13 @@ class BenchmarkDomain(object):
 
 
     def PlotBenhmark(self,savefig=''):
+        '''
+        Show the central x-z slice of ``MaterialMap`` (for checking the geometry).
+
+        Depth is shown in mm with the same 8.5 mm offset used in
+        ``CreateBenchmark1``, and is limited to 8.5-120 mm. If ``savefig`` is not
+        empty, the figure is also saved to that path.
+        '''
         ex=[self.xc.min()*1e3,
             self.xc.max()*1e3,
             self.zc.max()*1e3+8.5,
@@ -552,6 +916,14 @@ class BenchmarkDomain(object):
             plt.savefig(savefig,dpi=200,bbox_inches='tight')
 
     def SaveBenchmark(self,fname):
+        '''
+        Write the benchmark input file that BabelBrain reads as ``BenchmarkTestFile``.
+
+        The HDF5 file (written with BabelViscoFDTD's ``SaveToH5py``) has the keys
+        ``MaterialMap``, ``SpatialStep``, ``Materials`` and ``TestType``. BabelBrain
+        also reads the optional keys ``QCorrArr`` and ``FixedAcousticPower``, which
+        are not written here.
+        '''
         BData={'MaterialMap':self.MaterialMap,
                'SpatialStep':self.SpatialStep,
                'Materials':self.Materials,
@@ -559,6 +931,45 @@ class BenchmarkDomain(object):
         SaveToH5py(BData,fname)
 
 class BENCHMARKS(object):
+    '''
+    One-at-a-time sensitivity analysis of BabelBrain outputs to tissue properties.
+
+    Reads the property table (``XlsInput``) and, for each property and each
+    classifier (``Reference``/``LOW``/``HIGH``), builds a benchmark domain where
+    only that one value differs from the reference. It then runs BabelBrain Steps
+    2 and 3 on it and stores one thermal ``.h5`` per case. Finished cases are
+    skipped, so an interrupted run can be resumed.
+
+    Expected spreadsheet columns: ``TissueType`` (``Water``/``Brain``/``Skull``),
+    ``Property`` (``Density``, ``SoS``, ``Attenuation``, ``Absorption``,
+    ``Specific Heat``, ``Thermal Conductivity``, ``Perfusion``), ``Classifier`` and
+    ``Value``. Blank cells are forward-filled. Attenuation is given in dB/cm and
+    converted to Np/m. Absorption is a fraction (a.u.) for brain and dB/cm for
+    skull; skull absorption is converted to a fraction of skull attenuation, since
+    BabelBrain expects a fraction.
+
+    Every case uses a 64 mm aperture, 64 mm focal length single-element transducer,
+    an Isppa of 5 W/cm^2, and one 80 s on / 80 s off sonication at 10% duty cycle
+    and 5 Hz PRF.
+
+    Parameters
+    ----------
+    BasesDir : str
+        Root folder for ``BENCH_INPUT.h5``, the per-benchmark result folders
+        (``Benchmark<N>_<InFix>_<PPW>PPW``) and the reports.
+    XlsInput : str
+        Property table (.xlsx).
+    TempDataOutDir : str
+        Working folder for BabelBrain's intermediate files.
+    InFix : str
+        Label added to result folders and report names.
+    ComputingDevice : str
+        GPU device name (substring match, e.g. ``'M3'``).
+    COMPUTING_BACKEND : int
+        1 CUDA, 2 OpenCL, 3 Metal, 4 MLX.
+    Frequency : float
+        Frequency in Hz. ``AnalysisBenchMark`` assumes 500 kHz.
+    '''
     def __init__(self,
                  BasesDir='/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks',
                  XlsInput='/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/TablePropertiesSimulationsV5.xlsx',
@@ -577,6 +988,21 @@ class BENCHMARKS(object):
         self.Frequency=Frequency
 
     def RunCombinationBenchMark1(self,PPW=6):
+        '''
+        Run Benchmark 1 (water + brain slab) for every brain property value.
+
+        Builds one ``CreateBenchmark1`` domain per (Property, Classifier). Water
+        and brain start at their ``Reference`` values and only the tested brain
+        property is changed. The reference case runs once. Results go to
+        ``<BasesDir>/Benchmark1_<InFix>_<PPW>PPW/Bench1_<Property>_<Classifier>.h5``
+        (``Bench1_Reference.h5`` for the baseline). Cases whose file already exists
+        are skipped.
+
+        Parameters
+        ----------
+        PPW : int
+            Points per wavelength (6 or 9).
+        '''
         XlsInput = self.XlsInput
         BasePath = self.TempDataOutDir
         ID ='Test'
@@ -690,8 +1116,26 @@ class BENCHMARKS(object):
                 resfiles=S.RUN_ALL_THERMAL(bForceNoAbsorptionSkullScalp=False)
                 shutil.move(resfiles['Test'][0],fullname)
 
-    #we run for sensitivity analysis for soft tissue 
+    #we run for sensitivity analysis for soft tissue
     def RunCombinationBenchMark2(self,PPW=6):
+        '''
+        Run Benchmark 2 (water + skull shell + brain) for every brain and skull property value.
+
+        Builds one ``CreateBenchmark2`` domain per (TissueType in Brain/Skull,
+        Property, Classifier). All tissues start at their ``Reference`` values and
+        one property of one tissue is changed. Skull absorption is always passed to
+        BabelBrain as a fraction of skull attenuation, so changing skull attenuation
+        also recalculates that fraction to keep the absorption coefficient (Np/m)
+        constant. A ``ValueError`` is raised if the fraction is above 1. Results go
+        to ``<BasesDir>/Benchmark2_<InFix>_<PPW>PPW/Bench2_<Tissue>_<Property>_<Classifier>.h5``
+        (``Bench2_Reference.h5`` for the baseline). Cases whose file already exists
+        are skipped.
+
+        Parameters
+        ----------
+        PPW : int
+            Points per wavelength (6 or 9).
+        '''
         XlsInput = self.XlsInput
         BasePath = self.TempDataOutDir
         ID ='Test'
@@ -840,6 +1284,47 @@ class BENCHMARKS(object):
 
                 
     def AnalysisBenchMark(self,AdjustedIsspa=60,benchtype=2,PPW=6):
+        '''
+        Extract safety and efficacy metrics from every thermal result of a benchmark.
+
+        Each case is rescaled to the same free-field (water) intensity
+        ``AdjustedIsspa``, as an operator would program it. The in-tissue Isppa is
+        ``AdjustedIsspa * RatioLosses``, where ``RatioLosses`` is BabelBrain's
+        tissue/water energy ratio. Temperature rises scale linearly with the ratio
+        to the simulated ``Isppa``. Thermal dose (CEM43, in minutes) is recalculated
+        from the rescaled temperature curves at the monitoring points with R = 0.25
+        below 43 °C and 0.5 at or above.
+
+        Metrics per case:
+
+        * ``Max. Intensity Brain``: in-tissue Isppa (W/cm^2) at the pressure peak in
+          brain.
+        * ``Max. Temperature Brain`` / ``Skull``: peak temperature rise (°C) from
+          BabelBrain's ``TI`` / ``TIC``. Skull is NaN for Benchmark 1.
+        * ``Max. Temperature Target``: temperature rise at the end of sonication at
+          the pressure peak in brain.
+        * ``MI``: mechanical index from the peak pressure (assumes 0.5 MHz).
+        * ``Thermal Dose Brain`` / ``Skull``: CEM43 at the monitoring points.
+
+        Parameters
+        ----------
+        AdjustedIsspa : float
+            Free-field Isppa (W/cm^2) to normalize to.
+        benchtype : int
+            1 or 2.
+        PPW : int
+            Selects the results folder.
+
+        Returns
+        -------
+        FinalData : dict of lists
+            One row per case (``Type`` = case label, e.g. ``'Brain SoS HIGH'``),
+            including ``Reference``.
+        OrgData : dict
+            Per metric, ``{'Property': [...], 'High': [...], 'Low': [...]}`` for the
+            non-reference cases, ready for low/high range plots. Property labels are
+            LaTeX symbols with a tissue subscript (e.g. ``$c_b$``).
+        '''
 
         XlsInput = self.XlsInput
 
@@ -1006,6 +1491,17 @@ class BENCHMARKS(object):
         return FinalData,OrgData
 
     def GenerateReportsBenchmark(self,PPW=6,benchtype=2):
+        '''
+        Plot and tabulate the sensitivity results of one benchmark.
+
+        Calls ``AnalysisBenchMark`` and draws one panel per metric. Each tested
+        property is a floating bar from its LOW to its HIGH result, and the
+        reference value is a dotted line. Skull metrics are dropped for
+        Benchmark 1. Saves ``BabelBrain_Benchmark<N>-<PPW>PPW-<InFix>`` as
+        ``.png``, ``.pdf``, ``.svg`` (figure) and ``.xlsx``, ``.csv`` (all cases)
+        in ``BasesDir``. Switches matplotlib to the non-interactive ``Agg``
+        backend, so it can run headless.
+        '''
         matplotlib.use("Agg")
         
         infix=self.InFix

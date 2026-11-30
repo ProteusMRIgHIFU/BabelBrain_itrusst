@@ -3,17 +3,23 @@ Execute BabelBrain Benchmark tests
 Author: Samuel Pichardo, Ph.D. University of Calgary
 Date: Nov 30, 2026
 
-Prepare a YAML file with the  inputs fields as below
+Runs the full tissue-property sensitivity analysis (see Code.BENCHMARKS):
+Benchmark 1 (water + brain slab) and Benchmark 2 (water + skull shell + brain),
+each at 6 and 9 points per wavelength, followed by the reports (figures plus
+xlsx/csv tables) for each of the four combinations. Cases already computed are
+skipped, so an interrupted run can be resumed by running the same command again.
 
-BasesDir: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks'
-XlsInput: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/TablePropertiesSimulationsV5.xlsx'
-TempDataOutDir: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/OutputDir'
-InFix: 'Oct28_2026'
-ComputingDevice: 'M3'
-COMPUTING_BACKEND: 3  #1 for CUDA, 2 for OpenCL, 3 for Metal
-Frequency: 500.0e3
+Prepare a YAML file with the input fields below (see ExampleInput.yaml):
 
-Then run script with 
+BasesDir: '/path/to/Benchmarks'             # results, reports and BENCH_INPUT.h5
+XlsInput: '/path/to/TablePropertiesSimulationsV5.xlsx'  # tissue property table
+TempDataOutDir: '/path/to/Benchmarks/OutputDir'  # BabelBrain scratch files
+InFix: 'Oct28_2026'                         # label for result folders/reports
+ComputingDevice: 'M3'                       # GPU name (substring match)
+COMPUTING_BACKEND: 3  #1 for CUDA, 2 for OpenCL, 3 for Metal, 4 for MLX
+Frequency: 500.0e3                          # Hz
+
+Then run script with
 
   python RUN_BENCH_BABELBRAIN.py InputParams.yaml
 '''
@@ -25,7 +31,14 @@ from pprint import pprint
 import argparse
 
 def main():
-    
+    '''
+    Command-line entry point: read the input YAML and run all benchmarks and reports.
+
+    Prints the parsed property table (attenuation and absorption converted from
+    dB/cm to Np/m) for reference only. The table actually used by the simulations
+    is read again, and converted, inside each ``Code.BENCHMARKS`` method.
+    '''
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('InputYAML')
     a = ap.parse_args()
