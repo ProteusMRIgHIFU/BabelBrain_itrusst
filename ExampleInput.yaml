@@ -1,0 +1,7 @@
+BasesDir: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks'
+XlsInput: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/TablePropertiesSimulationsV5.xlsx'
+TempDataOutDir: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/OutputDir'
+InFix: 'Oct28_2026'
+ComputingDevice: 'M3'
+COMPUTING_BACKEND: 3  #1 for CUDA, 2 for OpenCL, 3 for Metal
+Frequency: 500.0e3

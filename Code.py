@@ -6,9 +6,8 @@ import time
 from multiprocessing import Process, Queue
 import nibabel
 from glob import glob
+import matplotlib
 import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
-from mpl_toolkits.axes_grid1 import ImageGrid
 import shutil
 
 # ## Additions to path
@@ -188,12 +187,6 @@ def RunAcousticSimSingle(T1W,
         raise RuntimeError("Error when running transcranial simulation!!")
 
 
-# ## Function to run thermal modelling
-# It calls the same code as in the BabelBrain's GUI step 3
-
-# In[31]:
-
-
 def RunThermalSim(case,
                   AllDC_PRF_Duration,
                   TxSystem='Single',
@@ -328,6 +321,7 @@ class ALL_SIM(object):
                  BasePath,
                  T1W,
                  ComputingDevice,
+                 COMPUTING_BACKEND,
                  Frequency,
                  PPW,
                  TX,
@@ -340,6 +334,7 @@ class ALL_SIM(object):
         self.BasePath=BasePath
         self.T1W=T1W
         self.ComputingDevice=ComputingDevice
+        self.COMPUTING_BACKEND=COMPUTING_BACKEND
         self.Frequency=Frequency
         self.BasePPW=PPW
         self.TX=TX
@@ -405,7 +400,7 @@ class ALL_SIM(object):
                         deviceName=self.ComputingDevice,
                         Frequency=self.Frequency, #in Hz
                         PPW=self.BasePPW,
-                        COMPUTING_BACKEND=3,
+                        COMPUTING_BACKEND=self.COMPUTING_BACKEND,
                         zLengthBeyonFocalPointWhenNarrow=self.zLengthBeyonFocalPointWhenNarrow, 
                         bUseCT = False,
                         bForceHomogenousMedium=bForceHomogenousMedium,
@@ -448,7 +443,7 @@ class ALL_SIM(object):
                         TxSystem=self.TX['TxSystem'],
                         Frequency=self.Frequency,
                         deviceName=self.ComputingDevice,
-                        COMPUTING_BACKEND=3,
+                        COMPUTING_BACKEND=self.COMPUTING_BACKEND,
                         BaseIsppa=self.BaseIsppa,
                         bRefocus = False,
                         bForceNoAbsorptionSkullScalp=bForceNoAbsorptionSkullScalp,
@@ -458,229 +453,6 @@ class ALL_SIM(object):
             os.remove(s)
         ALL_RESULTFiles[self.ID]=resfiles
         return ALL_RESULTFiles
-
-    def DO_ANALYSIS(self,bKeepPlotsOpen=False,bMaskScalpSkull=True):
-        DataCollection=[]
-        
-        for ID in self.MatResults:
-            Data=[]
-            if self.TX['TxSystem']=='Single':
-                case = os.path.join(self.BasePath,ID+'_Single_%ikHz_%iPPW_Foc%03.1f_Diam%03.1f_DataForSim.h5' \
-                                           %(int(self.Frequency/1e3),
-                                             self.BasePPW,
-                                             self.TX['FocalLength']*1e3,
-                                             self.TX['Aperture']*1e3))
-            else:
-                case = os.path.join(self.BasePath,ID+'_'+self.TX['TxSystem'] + '_%ikHz_%iPPW_DataForSim.h5' \
-                                           %(int(self.Frequency/1e3),self.BasePPW))
-            PrevFiles=[]
-            for combination in self.AllDC_PRF_Duration:
-                ThermalName=GetThermalOutName(case,combination['Duration'],
-                                                        combination['DurationOff'],
-                                                        combination['DC'],
-                                                        self.BaseIsppa,
-                                                        combination['PRF'],
-                                                        combination['Repetitions'])+'.h5'
-                Data.append(ReadFromH5py(ThermalName))
-            
-            assert(len(Data)==2)
-
-            line=[ID]
-           
-            A=Data[0]
-            B=Data[1]
-            maxTemp=0.0
-            maxIntensity=0.0
-            for a in [A,B]:
-                Density=a['MaterialList']['Density'][a['MaterialMap']]
-                SoS=a['MaterialList']['SoS'][a['MaterialMap']]
-                a['Intensity']=a['p_map']**2/2/Density/SoS/1e4 # in W/cm2
-                
-                selReg=a['MaterialMap']<=3
-                a['TempEndFUS']-=37.0
-                if bMaskScalpSkull:
-                    a['TempEndFUS'][selReg]=0.0
-                if bMaskScalpSkull:
-                    a['Intensity'][selReg]=0.0
-                a['p_map'][selReg]=0.0
-                a['IsppaWater']=a['Isppa']/a['RatioLosses']
-                
-                maxTemp=np.max((np.max(a['TempEndFUS']),maxTemp))
-                maxIntensity=np.max((np.max(a['Intensity']),maxIntensity))
-                a['z_vec']-=a['z_vec'][0]
-                line.append(a['Intensity'].max())
-
-            for a in [A,B]:
-                a['TempEndFUS']/=maxTemp
-
-            dx=np.mean(np.diff(a['x_vec']))
-            zooms=np.array([dx,dx,dx])
-            line.append(A['TempEndFUS'].max())
-            line.append(B['TempEndFUS'].max())
-            line.append(100 * np.abs(A['TempEndFUS'].max() - B['TempEndFUS'].max()))
-            line.append(A['RatioLosses'])
-            line.append(B['RatioLosses'])
-
-            VolA=CalcVolumetricMetrics(A['p_map'],zooms)
-            VolB=CalcVolumetricMetrics(B['p_map'],zooms)
-            
-            LocMaxA=np.where(A['p_map']==A['p_map'].max())
-            LocMaxA=np.array([LocMaxA[0][0],LocMaxA[1][0],LocMaxA[2][0]])*zooms
-           
-            LocMaxB=np.where(B['p_map']==B['p_map'].max())
-            LocMaxB=np.array([LocMaxB[0][0],LocMaxB[1][0],LocMaxB[2][0]])*zooms
-
-            line.append(np.linalg.norm(VolA['centroid']-VolB['centroid']))
-            line.append(np.linalg.norm(LocMaxA-LocMaxB))
-            line.append(100 * (VolA['volume'] -VolB['volume']) /VolA['volume'])
-            line.append( 100 * (VolA['long_axis'] - VolB['long_axis']) / VolA['long_axis'])
-            line.append(100 * (VolA['minor_axis_1'] - VolB['minor_axis_1']) / VolA['minor_axis_1'])
-            line.append(100 * (VolA['minor_axis_2'] - VolB['minor_axis_2']) / VolA['minor_axis_2'])
-
-            #thermal profiles
-            VolA=CalcVolumetricMetrics(A['TempEndFUS'],zooms)
-            VolB=CalcVolumetricMetrics(B['TempEndFUS'],zooms)
-            
-            LocMaxA=np.where(A['TempEndFUS']==A['TempEndFUS'].max())
-            LocMaxA=np.array([LocMaxA[0][0],LocMaxA[1][0],LocMaxA[2][0]])*zooms
-           
-            LocMaxB=np.where(B['TempEndFUS']==B['TempEndFUS'].max())
-            LocMaxB=np.array([LocMaxB[0][0],LocMaxB[1][0],LocMaxB[2][0]])*zooms
-
-            line.append(np.linalg.norm(VolA['centroid']-VolB['centroid']))
-            line.append(np.linalg.norm(LocMaxA-LocMaxB))
-            line.append(100 * (VolA['volume'] -VolB['volume']) /VolA['volume'])
-            line.append( 100 * (VolA['long_axis'] - VolB['long_axis']) / VolA['long_axis'])
-            line.append(100 * (VolA['minor_axis_1'] - VolB['minor_axis_1']) / VolA['minor_axis_1'])
-            line.append(100 * (VolA['minor_axis_2'] - VolB['minor_axis_2']) / VolA['minor_axis_2'])
-
-            
-
-            def showmatmap(ax,MatMap):
-                im=ax.imshow(MatMap[sz[0]//2,:,:].T,cmap=plt.cm.Spectral_r,alpha=0.35,extent=ex,vmin=3,vmax=7)
-            
-                values = np.unique(MatMap[sz[0]//2,:,:].ravel())
-                values=values[values>=3]
-                colors = [ im.cmap(im.norm(value)) for value in values]
-                # create a patch (proxy artist) for every color 
-                labels=['other','brain generic','white matter','gray matter','csf']
-                patches = [ mpatches.Patch(color=colors[i],alpha=0.35,label=labels[i] ) for i in range(len(values)) ]
-                ax.legend(handles=patches, loc=2,framealpha=1,facecolor='w',fontsize=10) # bbox_to_anchor=(1.05, 1), borderaxespad=0. )
-            
-            DataCollection.append(line)
-            
-            maxTemp=1.0
-            sz=A['TempEndFUS'].shape
-
-            plt.rcParams['font.size']=14
-            
-            fig=plt.figure(figsize=(10,10))
-
-            grid = ImageGrid(fig, 111,          # as in plt.subplot(111)
-                 nrows_ncols=(2,2),
-                 axes_pad=(0.15,0.35),
-                 share_all=True,
-                 cbar_location="right",
-                 cbar_mode="edge",
-                 cbar_size="7%",
-                 cbar_pad=0.15,
-                 )
-            
-            ax1=grid[2]
-            ex=[A['y_vec'].min(),A['y_vec'].max(),A['z_vec'].max(),A['z_vec'].min()]
-            
-            tmap=A['TempEndFUS'][sz[0]//2,:,:].copy()
-            tmap=np.ma.masked_where(tmap<tmap.max()*0.15,tmap)
-            ax1.imshow(tmap.T,cmap=plt.cm.jet,vmin=0.0,vmax=maxTemp,extent=ex)
-            showmatmap(ax1,A['MaterialMap'])
-            
-            ax1.set_title('Temperature - homogenous',fontsize=12)
-            ax1.set_ylabel('Z (mm)')
-            ax1.set_xlabel('X (mm)')
-            
-            ax2=grid[3]
-            tmap=B['TempEndFUS'][sz[0]//2,:,:].copy()
-            tmap=np.ma.masked_where(tmap<tmap.max()*0.15,tmap)
-            tc=ax2.imshow(tmap.T,cmap=plt.cm.jet,vmin=0.0,vmax=maxTemp,extent=ex)
-            showmatmap(ax2,B['MaterialMap'])
-            # put those patched as legend-handles into the legend
-            ax2.set_title('Temperature - segmented',fontsize=12)
-            
-            # plt.colorbar(tc)
-            cb=ax2.cax.colorbar(tc)
-            cb.set_label('a.u.')
-            ax2.cax.toggle_label(True)
-            # ax2.set_yticks([])
-            ax2.set_xlabel('X (mm)')
-
-
-            ax1=grid[0]
-            ex=[A['y_vec'].min(),A['y_vec'].max(),A['z_vec'].max(),A['z_vec'].min()]
-            
-            tmap=A['Intensity'][sz[0]//2,:,:].copy()
-            tmap=np.ma.masked_where(tmap<tmap.max()*0.15,tmap)
-            ax1.imshow(tmap.T,cmap=plt.cm.jet,vmin=0.0,vmax=maxIntensity,extent=ex)
-            showmatmap(ax1,A['MaterialMap'])
-            
-            ax1.set_title('I$_{{SPPA}}$ - homogenous',fontsize=12)
-            ax1.set_ylabel('Z (mm)')
-            
-            
-            ax2=grid[1]
-            tmap=B['Intensity'][sz[0]//2,:,:].copy()
-            tmap=np.ma.masked_where(tmap<tmap.max()*0.15,tmap)
-            tc=ax2.imshow(tmap.T,cmap=plt.cm.jet,vmin=0.0,vmax=maxIntensity,extent=ex)
-            showmatmap(ax2,B['MaterialMap'])
-            # put those patched as legend-handles into the legend
-            ax2.set_title('I$_{{SPPA}}$ - segmented', fontsize=12)
-            
-            # plt.colorbar(tc)
-            cb=ax2.cax.colorbar(tc)
-            cb.set_label('W/cm$^2$')
-            ax2.cax.toggle_label(True)
-            # ax2.set_yticks([])
-            ax2.set_xlabel('X (mm)')
-            
-            plt.suptitle('Location: '+ID,y=0.93)
-            # plt.tight_layout(w_pad=0)
-
-            
-            bname=os.path.dirname(ThermalName)+os.sep+'plots'
-            if not os.path.isdir(bname):
-                os.makedirs(bname)
-            
-            fname=bname+os.sep+ID+'-Comparison.pdf'
-            fig.savefig(fname,bbox_inches='tight')
-            if not bKeepPlotsOpen:
-                plt.close('all')
-        Headers=['ID','Max. Isppa generic','Max. Isppa segmented','Max. temp. generic','Max. temp. segmented',\
-                 'Difference temp.','losses generic','losses segmented',\
-                'Distance focal centroid','Distance focal max','Difference volume','Difference acoustic long axis',\
-                'Difference acoustic width 1','Difference acoustic width 2',
-                'Distance focal centroid thermal','Distance focal max thermal','Difference volume thermal','Difference thermal long axis',\
-                'Difference thermal width 1','Difference thermal width 2']
-        ds=pd.DataFrame(DataCollection, columns=Headers)
-        ds = ds.set_index(['ID'])
-        ds.to_csv(self.CSVFile)
-        self.DS=ds
-
- 
-    def DO_SUMMARY(self):
-        if hasattr(self,'DS'):
-            ds=self.DS
-        else:
-            ds=pd.read_csv(self.CSVFile)
-
-        print('Avg/std abs. difference temperature',np.mean(ds['Difference temp.']),np.std(ds['Difference temp.']))
-        LossesA=ds['losses generic']
-        LossesB=ds['losses segmented']
-        diffLosses=np.abs(100*(LossesA-LossesB)/LossesA)
-        print('Avg/std losses',np.mean(diffLosses),np.std(diffLosses))
-        print('Avg/std abs. difference volume',np.mean(np.abs(ds['Difference volume'])),np.std(np.abs(ds['Difference volume'])))
-        print('Avg/std distance centroid',np.mean(ds['Distance focal centroid']),np.std(ds['Distance focal centroid']))
-        print('Avg/std abs. difference thermal volume',np.mean(np.abs(ds['Difference volume thermal'])),np.std(np.abs(ds['Difference volume thermal'])))
-        print('Avg/std distance thermal centroid',np.mean(ds['Distance focal centroid thermal']),np.std(ds['Distance focal centroid thermal']))
-
 
 class BenchmarkDomain(object):
     def __init__(self,PPW=6,
@@ -787,229 +559,99 @@ class BenchmarkDomain(object):
                'TestType':self.TestType}
         SaveToH5py(BData,fname)
 
-def RunCombinationBenchMark1(XlsInput=os.getcwd()+os.sep+'TablePropertiesSimulationsV5.xlsx',
-                            ComputingDevice='M3',
-                            BasePath=os.getcwd()+os.sep+'OutputDir',
-                            PPW=6,
-                            ID ='Test',
-                            BenchmarkTestFile=os.getcwd()+os.sep+'BENCH_INPUT.h5'):
+class BENCHMARKS(object):
+    def __init__(self,
+                 BasesDir='/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks',
+                 XlsInput='/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/TablePropertiesSimulationsV5.xlsx',
+                 TempDataOutDir='/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/OutputDir',
+                 InFix='Oct28_2026',
+                 ComputingDevice='M3',
+                 COMPUTING_BACKEND=3 , #1 for CUDA, 2 for OpenCL, 3 for Metal
+                 Frequency=500e3,
+                 ):
+        self.BasesDir=BasesDir
+        self.XlsInput=XlsInput
+        self.TempDataOutDir=TempDataOutDir
+        self.InFix=InFix
+        self.ComputingDevice=ComputingDevice
+        self.COMPUTING_BACKEND=COMPUTING_BACKEND
+        self.Frequency=Frequency
 
+    def RunCombinationBenchMark1(self,PPW=6):
+        XlsInput = self.XlsInput
+        BasePath = self.TempDataOutDir
+        ID ='Test'
     
-    df=pd.read_excel(XlsInput).ffill(axis=0)
+        ComputingDevice=self.ComputingDevice
+        COMPUTING_BACKEND=self.COMPUTING_BACKEND
+        BenchmarkTestFile=os.path.join(self.BasesDir,'BENCH_INPUT.h5')
 
-    mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
+        df=pd.read_excel(XlsInput).ffill(axis=0)
+        mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
+        df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
 
-    df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
+        #we convert attenuation from dB to Neper
+        for k in df.index.unique('TissueType'):
+            df.loc[(k,'Attenuation'),'Value']=df.loc[k,'Attenuation']['Value'].values*100/(20*np.log10(np.exp(1)))
+            if k=='Skull':
+                df.loc[(k,'Absorption'),'Value']=df.loc[k,'Absorption']['Value'].values*100/(20*np.log10(np.exp(1)))
 
-    #we convert attenuation from dB to Neper
-    for k in df.index.unique('TissueType'):
-        df.loc[(k,'Attenuation'),'Value']=df.loc[k,'Attenuation']['Value'].values*100/(20*np.log10(np.exp(1)))
-        if k=='Skull':
-            df.loc[(k,'Absorption'),'Value']=df.loc[k,'Absorption']['Value'].values*100/(20*np.log10(np.exp(1)))
-
-    print(df)
-
-    os.makedirs(BasePath,exist_ok=True)
-    
-    bBaseLineDone=False
-    BabelNames={'Density':'Density',
-                'SoS':'LongSoS',
-                'Absorption':'Absorption',
-                'Attenuation':'LongAtt',
-                'Perfusion':'Perfusion',
-                'Specific Heat':'SpecificHeat',
-                'Thermal Conductivity':'Conductivity'}
-
-    
-    for Property in df.index.unique('Property'):
-        for case in df.index.unique('Classifier'):
-            if case == 'Reference':
-                fname = 'Bench1_Reference'
-            else:
-                fname = f'Bench1_{Property}_'
-            if case =='Reference' and bBaseLineDone:
-                continue
-            if case !='Reference':
-                fname += case
-            fname+='.h5'
-            #we populate first with the Baseline values, and we also populate water values
-            BenchMarkMaterialWater={}
-            BenchMarkMaterial1={}
-            for k in BabelNames:
-                BenchMarkMaterial1[BabelNames[k]]=df.loc['Brain', k,'Reference']['Value']
-                BenchMarkMaterialWater[BabelNames[k]]=df.loc['Water', k,'Reference']['Value']
-
-            #we also add a few extra not used for this test with 0 values
-            BenchMarkMaterial1['ShearSoS']=0.0
-            BenchMarkMaterial1['ShearAtt']=0.0
-            BenchMarkMaterialWater['ShearSoS']=0.0
-            BenchMarkMaterialWater['ShearAtt']=0.0
-
-            BenchMarkMaterial1[BabelNames[Property]]=df.loc['Brain', Property,case]['Value']
-            
-
-            print(Property,case,fname,BenchMarkMaterial1)
-            
-            if case =='Reference' and not bBaseLineDone:
-                bBaseLineDone=True
-
-            FinalOutDir=f'Benchmark1_Oct28_2026_{PPW}PPW'+os.sep
-            os.makedirs(FinalOutDir,exist_ok=True)
-
-            fullname = FinalOutDir+fname
-
-            if os.path.isfile(fullname):
-                print('skipping', fullname)
-                continue
-     
-            T1W = os.path.join(BasePath,'T1.nii.gz')
-            Frequency=500e3
-            TX={}
-            TX['TxSystem']='Single'
-            TX['Aperture'] = 64e-3
-            TX['FocalLength'] = 64e-3
-            zLengthBeyonFocalPointWhenNarrow = 0.09562858
-            
-            BaseIsppa = 5.0
-            AllDC_PRF_Duration=[]
-            entry={'DC':0.1,
-                   'PRF':5.0,'Duration':80.0,'DurationOff':80.0,
-                   'Repetitions':1,
-                   'NumberGroupedSonications':1,
-                   'PauseBetweenGroupedSonications':0.0}
-
-            AllDC_PRF_Duration.append(entry)
+        os.makedirs(BasePath,exist_ok=True)
         
-            C=BenchmarkDomain(PPW=PPW)
-            C.CreateBenchmark1(BenchMarkMaterialWater=BenchMarkMaterialWater,
-                               BenchMarkMaterial1=BenchMarkMaterial1)
+        bBaseLineDone=False
+        BabelNames={'Density':'Density',
+                    'SoS':'LongSoS',
+                    'Absorption':'Absorption',
+                    'Attenuation':'LongAtt',
+                    'Perfusion':'Perfusion',
+                    'Specific Heat':'SpecificHeat',
+                    'Thermal Conductivity':'Conductivity'}
 
-            C.SaveBenchmark(BenchmarkTestFile)
-    
-            S=ALL_SIM(ID,
-                            BasePath,
-                            T1W,
-                            ComputingDevice,
-                            Frequency,
-                            PPW,
-                            TX,
-                            zLengthBeyonFocalPointWhenNarrow,
-                            BaseIsppa,
-                            AllDC_PRF_Duration,
-                            BenchmarkTestFile)
-            S.RUN_ALL_DOMAIN_GENERATION()
-            S.RUN_ALL_TUS(bForceRecalc=True)
-            resfiles=S.RUN_ALL_THERMAL(bForceNoAbsorptionSkullScalp=False)
-            shutil.move(resfiles['Test'][0],fullname)
-
-#we run for sensitivity analysis for soft tissue 
-def RunCombinationBenchMark2(XlsInput=os.getcwd()+os.sep+'TablePropertiesSimulationsV5.xlsx',
-                            ComputingDevice='M3',
-                            BasePath=os.getcwd()+os.sep+'OutputDir',
-                            PPW=6,
-                            ID ='Test',
-                            BenchmarkTestFile=os.getcwd()+os.sep+'BENCH_INPUT.h5'):
-    df=pd.read_excel(XlsInput).ffill(axis=0)
-
-    mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
-
-    df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
-
-    #we convert attenuation and absorption from dB to Neper
-    for k in df.index.unique('TissueType'):
-        df.loc[(k,'Attenuation'),'Value']=df.loc[k,'Attenuation']['Value'].values*100/(20*np.log10(np.exp(1)))
-        if k=='Skull':
-            df.loc[(k,'Absorption'),'Value']=df.loc[k,'Absorption']['Value'].values*100/(20*np.log10(np.exp(1)))
-    print(df)
-
-    os.makedirs(BasePath,exist_ok=True)
-    
-    bBaseLineDone=False
-    BabelNames={'Density':'Density',
-                'SoS':'LongSoS',
-                'Absorption':'Absorption',
-                'Attenuation':'LongAtt',
-                'Perfusion':'Perfusion',
-                'Specific Heat':'SpecificHeat',
-                'Thermal Conductivity':'Conductivity'}
-
-    for TissueType in ['Brain','Skull']:
+        
         for Property in df.index.unique('Property'):
             for case in df.index.unique('Classifier'):
                 if case == 'Reference':
-                    fname = 'Bench2_Reference'
+                    fname = 'Bench1_Reference'
                 else:
-                    fname = f'Bench2_{TissueType}_{Property}_'
+                    fname = f'Bench1_{Property}_'
                 if case =='Reference' and bBaseLineDone:
                     continue
                 if case !='Reference':
                     fname += case
                 fname+='.h5'
-
-                #we populate first with the Reference values, and we also populate water values
-                MATERIALS={}
-                MATERIALS['Water']={}
-                MATERIALS['Brain']={}
-                MATERIALS['Skull']={}
-
-                #For absorption, for the time being, we calculate the fraction now of the absorption over attenuation. 
-                #In future version of BabelBrain, we will code in Np/m, but because the tested values are never 
-                # above the attenuation, we can stil use a fraction. We are adding a sanity test that it can 
-                # never be above 1.0
-
+                #we populate first with the Baseline values, and we also populate water values
+                BenchMarkMaterialWater={}
+                BenchMarkMaterial1={}
                 for k in BabelNames:
-                    for kk in MATERIALS:
-                        if kk=='Skull':
-                            #for skull we need special handling for absorption
-                            if k!='Absorption':
-                                MATERIALS[kk][BabelNames[k]]=df.loc[kk, k,'Reference']['Value']
-                            else:
-                                Absorption = df.loc[kk, 'Absorption','Reference']['Value'] / df.loc[kk, 'Attenuation','Reference']['Value']
-                                if Absorption>1.0:
-                                    raise ValueError(f'Absorption can never be larger than 1.0. Error for Reference value for {kk}')
-                                MATERIALS[kk][BabelNames['Absorption']]=Absorption
-                                print('Absorption reference',kk,Absorption,df.loc[kk, 'Attenuation','Reference'])
-                        else:
-                            MATERIALS[kk][BabelNames[k]]=df.loc[kk, k,'Reference']['Value']
-    
-                #we also add a few extra not used for this test with 0 values
-                for k in MATERIALS:
-                    MATERIALS[k]['ShearSoS']=0.0
-                    MATERIALS[k]['ShearAtt']=0.0
+                    BenchMarkMaterial1[BabelNames[k]]=df.loc['Brain', k,'Reference']['Value']
+                    BenchMarkMaterialWater[BabelNames[k]]=df.loc['Water', k,'Reference']['Value']
 
-                #we just modify one single value
-                if TissueType=='Skull':
-                    #for skull we need special handling for absorption
-                    if Property != 'Absorption':
-                        MATERIALS[TissueType][BabelNames[Property]]=df.loc[TissueType, Property,case]['Value']
-                        if Property == 'Attenuation': #we need to change absorption to make it relative to attenuation
-                            Absorption=df.loc[TissueType, 'Absorption','Reference']['Value']/df.loc[TissueType, Property,case]['Value']
-                            if Absorption>1.0:
-                                raise ValueError(f'Absorption can never be larger than 1.0. Error for test for {TissueType} {Property} and {case}, ')
-                            MATERIALS[TissueType][BabelNames['Absorption']]=Absorption                        
-                    else: 
-                        Absorption=df.loc[TissueType, Property,case]['Value']/df.loc[TissueType, 'Attenuation','Reference']['Value']
-                        if Absorption>1.0:
-                            raise ValueError(f'Absorption can never be larger than 1.0. Error for test for {TissueType} {Property} and {case}')
-                        MATERIALS[TissueType][BabelNames[Property]]=Absorption
-                else:
-                    MATERIALS[TissueType][BabelNames[Property]]=df.loc[TissueType, Property,case]['Value']
+                #we also add a few extra not used for this test with 0 values
+                BenchMarkMaterial1['ShearSoS']=0.0
+                BenchMarkMaterial1['ShearAtt']=0.0
+                BenchMarkMaterialWater['ShearSoS']=0.0
+                BenchMarkMaterialWater['ShearAtt']=0.0
+
+                BenchMarkMaterial1[BabelNames[Property]]=df.loc['Brain', Property,case]['Value']
                 
+
+                print(Property,case,fname,BenchMarkMaterial1)
                 
                 if case =='Reference' and not bBaseLineDone:
                     bBaseLineDone=True
 
-                FinalOutDir=f'Benchmark2_Oct28_2026_{PPW}PPW'+os.sep
+                FinalOutDir=os.path.join(self.BasesDir,f'Benchmark1_{self.InFix}_{PPW}PPW')
                 os.makedirs(FinalOutDir,exist_ok=True)
 
-                fullname = FinalOutDir+fname
+                fullname = os.path.join(FinalOutDir,fname)
+
 
                 if os.path.isfile(fullname):
                     print('skipping', fullname)
                     continue
-                
-                T1W = os.path.join(BasePath,'T1.nii.gz')
-                Frequency=500e3
+        
+                T1W = os.path.join(BasePath,'T1.nii.gz') # this file does not really exist, but this is how the rest of code 
+                Frequency=self.Frequency
                 TX={}
                 TX['TxSystem']='Single'
                 TX['Aperture'] = 64e-3
@@ -1019,252 +661,407 @@ def RunCombinationBenchMark2(XlsInput=os.getcwd()+os.sep+'TablePropertiesSimulat
                 BaseIsppa = 5.0
                 AllDC_PRF_Duration=[]
                 entry={'DC':0.1,
-                       'PRF':5.0,'Duration':80.0,'DurationOff':80.0,
-                       'Repetitions':1,
-                       'NumberGroupedSonications':1,
-                       'PauseBetweenGroupedSonications':0.0}
-    
+                    'PRF':5.0,'Duration':80.0,'DurationOff':80.0,
+                    'Repetitions':1,
+                    'NumberGroupedSonications':1,
+                    'PauseBetweenGroupedSonications':0.0}
+
                 AllDC_PRF_Duration.append(entry)
-                
-                
+            
                 C=BenchmarkDomain(PPW=PPW)
-                C.CreateBenchmark2(BenchMarkMaterialWater=MATERIALS['Water'],
-                                   BenchMarkMaterial1=MATERIALS['Brain'],
-                                   BenchMarkMaterial2=MATERIALS['Skull'])
+                C.CreateBenchmark1(BenchMarkMaterialWater=BenchMarkMaterialWater,
+                                BenchMarkMaterial1=BenchMarkMaterial1)
+
                 C.SaveBenchmark(BenchmarkTestFile)
-    
+        
                 S=ALL_SIM(ID,
-                                 BasePath,
-                                 T1W,
-                                 ComputingDevice,
-                                 Frequency,
-                                 PPW,
-                                 TX,
-                                 zLengthBeyonFocalPointWhenNarrow,
-                                 BaseIsppa,
-                                 AllDC_PRF_Duration,
-                                 BenchmarkTestFile)
+                                BasePath,
+                                T1W,
+                                ComputingDevice,
+                                COMPUTING_BACKEND,
+                                Frequency,
+                                PPW,
+                                TX,
+                                zLengthBeyonFocalPointWhenNarrow,
+                                BaseIsppa,
+                                AllDC_PRF_Duration,
+                                BenchmarkTestFile)
                 S.RUN_ALL_DOMAIN_GENERATION()
                 S.RUN_ALL_TUS(bForceRecalc=True)
                 resfiles=S.RUN_ALL_THERMAL(bForceNoAbsorptionSkullScalp=False)
                 shutil.move(resfiles['Test'][0],fullname)
 
-            
-def AnalysisBenchMark(XlsInput=os.getcwd()+os.sep+'TablePropertiesSimulationsV5.xlsx',
-                      AdjustedIsspa=60,benchtype=2,PPW=6):
-
-    shortnames={}
-    shortnames['SoS']='$c'
-    shortnames['Density']='$\\rho'
-    shortnames['Attenuation']='$\\alpha' 	
-    shortnames['Thermal Conductivity']='$\\kappa'
-    shortnames['Specific Heat']='$C'
-    shortnames['Perfusion']='$\\omega'
-    shortnames['Absorption']='$\\beta'
-
-    def RCoeff(Temperature):
-        R = np.ones(Temperature.shape)*0.25
-        R[Temperature>=43]=0.5
-        return R
-    df=pd.read_excel(XlsInput).ffill(axis=0)
-
-    mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
-
-    df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
-
-    #we convert attenuation and absorption from dB to Neper
-    for k in df.index.unique('TissueType'):
-        df.loc[(k,'Attenuation'),'Value']=df.loc[k,'Attenuation']['Value'].values*100/(20*np.log10(np.exp(1)))
-        if k=='Skull':
-            df.loc[(k,'Absorption'),'Value']=df.loc[k,'Absorption']['Value'].values*100/(20*np.log10(np.exp(1)))
-    print(df)
+    #we run for sensitivity analysis for soft tissue 
+    def RunCombinationBenchMark2(self,PPW=6):
+        XlsInput = self.XlsInput
+        BasePath = self.TempDataOutDir
+        ID ='Test'
     
-    bBaseLineDone=False
+        ComputingDevice=self.ComputingDevice
+        BenchmarkTestFile=os.path.join(self.BasesDir,'BENCH_INPUT.h5')
+        
+        df=pd.read_excel(XlsInput).ffill(axis=0)
 
-    FinalData={'Type':[],
-              'Max. Intensity Brain':[],
-              # 'Intensity Target':[],
-              'Max. Temperature Brain':[],
-              'Max. Temperature Skull':[],
-              'Max. Temperature Target':[],
-              'MI':[],
-              'Thermal Dose Brain':[],
-              'Thermal Dose Skull':[]}
-            #   'Thermal Dose Target':[]}
+        mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
 
-    def mb():
-        return {'Property':[],
-                'High':[],
-                'Low':[]}
-    OrgData={'Max. Intensity Brain':mb(),
-              # 'Intensity Target':mb(),
-              'Max. Temperature Brain':mb(),
-              'Max. Temperature Skull':mb(),
-              'Max. Temperature Target':mb(),
-              'MI':mb(),
-              'Thermal Dose Brain':mb(),
-              'Thermal Dose Skull':mb()}
-            #   'Thermal Dose Target':mb()}
+        df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
 
-    FocusZLoc=np.sqrt(64**2-32**2)
-    
-    
-    # for prop in df.index.unique('Property'):
-    if benchtype==1:
-        types=['Brain']
-    else:
-        types=['Brain','Skull']
-    for TissueType in types:
-        for prop in shortnames:
-            for case in df.index.unique('Classifier'):
-                if case =='Reference':
-                    fname = f'Bench{benchtype}_Reference'
-                else:
-                    if benchtype==1:
-                        fname = f'Bench{benchtype}_{prop}_'
+        #we convert attenuation and absorption from dB to Neper
+        for k in df.index.unique('TissueType'):
+            df.loc[(k,'Attenuation'),'Value']=df.loc[k,'Attenuation']['Value'].values*100/(20*np.log10(np.exp(1)))
+            if k=='Skull':
+                df.loc[(k,'Absorption'),'Value']=df.loc[k,'Absorption']['Value'].values*100/(20*np.log10(np.exp(1)))
+
+        os.makedirs(BasePath,exist_ok=True)
+        
+        bBaseLineDone=False
+        BabelNames={'Density':'Density',
+                    'SoS':'LongSoS',
+                    'Absorption':'Absorption',
+                    'Attenuation':'LongAtt',
+                    'Perfusion':'Perfusion',
+                    'Specific Heat':'SpecificHeat',
+                    'Thermal Conductivity':'Conductivity'}
+
+        for TissueType in ['Brain','Skull']:
+            for Property in df.index.unique('Property'):
+                for case in df.index.unique('Classifier'):
+                    if case == 'Reference':
+                        fname = 'Bench2_Reference'
                     else:
-                        fname = f'Bench{benchtype}_{TissueType}_{prop}_'
-                if case =='Reference' and bBaseLineDone:
-                    continue
-                if case !='Reference':
-                    fname += case
-                stype=fname.split(f'Bench{benchtype}_')[1].replace('_',' ')
-                fname+='.h5'
-                # print(fname)
-                if case =='Reference' and not bBaseLineDone:
-                    bBaseLineDone=True
-                fullname = f'Benchmark{benchtype}_Oct28_2026_{PPW}PPW/'+fname
-                DataThermal=ReadFromH5py(fullname)
-    
-                zv=DataThermal['z_vec'].copy()
-                zv-=zv.min()
-                ZFocInd=np.argmin(np.abs(zv-FocusZLoc))
-                focxy=DataThermal['p_map'].shape[0]//2
-                # print('ZFocInd',ZFocInd)
-                
-                SelIsppa=AdjustedIsspa*DataThermal['RatioLosses']
-                IsppaRatio=SelIsppa/DataThermal['Isppa']
-                BaselineTemperature=DataThermal['BaselineTemperature']
-                AdjustedTemp=((DataThermal['TemperaturePoints']-BaselineTemperature)*IsppaRatio+BaselineTemperature)
-                DoseUpdate=np.trapezoid(RCoeff(AdjustedTemp)**(43.0-AdjustedTemp),dx=DataThermal['dt'],axis=1)/60
-    
-                MTB=DataThermal['TI']*IsppaRatio+BaselineTemperature
-                
-                #assert(np.isclose(MTB,AdjustedTemp[0].max()))
-    
-                if benchtype==2:
-                    MTCCEM=DoseUpdate[1]
-                    SelBrain=np.isin(DataThermal['MaterialMap'],[2])
-                    MTC=DataThermal['TIC']*IsppaRatio+BaselineTemperature
-                else:
-                    MTC=np.nan
-                    MTCCEM=np.nan
-                    SelBrain=np.isin(DataThermal['MaterialMap'],[1])
-                MTBCEM=DoseUpdate[0]
+                        fname = f'Bench2_{TissueType}_{Property}_'
+                    if case =='Reference' and bBaseLineDone:
+                        continue
+                    if case !='Reference':
+                        fname += case
+                    fname+='.h5'
 
-                Loc=DataThermal['TargetLocation'] #target location
+                    #we populate first with the Reference values, and we also populate water values
+                    MATERIALS={}
+                    MATERIALS['Water']={}
+                    MATERIALS['Brain']={}
+                    MATERIALS['Skull']={}
 
-                #This is temperature at target or at the plane if multipoint
+                    #For absorption, for the time being, we calculate the fraction now of the absorption over attenuation. 
+                    #In future version of BabelBrain, we will code in Np/m, but because the tested values are never 
+                    # above the attenuation, we can stil use a fraction. We are adding a sanity test that it can 
+                    # never be above 1.0
+
+                    for k in BabelNames:
+                        for kk in MATERIALS:
+                            if kk=='Skull':
+                                #for skull we need special handling for absorption
+                                if k!='Absorption':
+                                    MATERIALS[kk][BabelNames[k]]=df.loc[kk, k,'Reference']['Value']
+                                else:
+                                    Absorption = df.loc[kk, 'Absorption','Reference']['Value'] / df.loc[kk, 'Attenuation','Reference']['Value']
+                                    if Absorption>1.0:
+                                        raise ValueError(f'Absorption can never be larger than 1.0. Error for Reference value for {kk}')
+                                    MATERIALS[kk][BabelNames['Absorption']]=Absorption
+                                    print('Absorption reference',kk,Absorption,df.loc[kk, 'Attenuation','Reference'])
+                            else:
+                                MATERIALS[kk][BabelNames[k]]=df.loc[kk, k,'Reference']['Value']
+        
+                    #we also add a few extra not used for this test with 0 values
+                    for k in MATERIALS:
+                        MATERIALS[k]['ShearSoS']=0.0
+                        MATERIALS[k]['ShearAtt']=0.0
+
+                    #we just modify one single value
+                    if TissueType=='Skull':
+                        #for skull we need special handling for absorption
+                        if Property != 'Absorption':
+                            MATERIALS[TissueType][BabelNames[Property]]=df.loc[TissueType, Property,case]['Value']
+                            if Property == 'Attenuation': #we need to change absorption to make it relative to attenuation
+                                Absorption=df.loc[TissueType, 'Absorption','Reference']['Value']/df.loc[TissueType, Property,case]['Value']
+                                if Absorption>1.0:
+                                    raise ValueError(f'Absorption can never be larger than 1.0. Error for test for {TissueType} {Property} and {case}, ')
+                                MATERIALS[TissueType][BabelNames['Absorption']]=Absorption                        
+                        else: 
+                            Absorption=df.loc[TissueType, Property,case]['Value']/df.loc[TissueType, 'Attenuation','Reference']['Value']
+                            if Absorption>1.0:
+                                raise ValueError(f'Absorption can never be larger than 1.0. Error for test for {TissueType} {Property} and {case}')
+                            MATERIALS[TissueType][BabelNames[Property]]=Absorption
+                    else:
+                        MATERIALS[TissueType][BabelNames[Property]]=df.loc[TissueType, Property,case]['Value']
+                    
+                    
+                    if case =='Reference' and not bBaseLineDone:
+                        bBaseLineDone=True
+
+                    FinalOutDir=os.path.join(self.BasesDir,f'Benchmark2_{self.InFix}_{PPW}PPW')
+                    os.makedirs(FinalOutDir,exist_ok=True)
+
+                    fullname = os.path.join(FinalOutDir,fname)
+
+                    if os.path.isfile(fullname):
+                        print('skipping', fullname)
+                        continue
+                    
+                    T1W = os.path.join(BasePath,'T1.nii.gz')
+                    Frequency=500e3
+                    TX={}
+                    TX['TxSystem']='Single'
+                    TX['Aperture'] = 64e-3
+                    TX['FocalLength'] = 64e-3
+                    zLengthBeyonFocalPointWhenNarrow = 0.09562858
+                    
+                    BaseIsppa = 5.0
+                    AllDC_PRF_Duration=[]
+                    entry={'DC':0.1,
+                        'PRF':5.0,'Duration':80.0,'DurationOff':80.0,
+                        'Repetitions':1,
+                        'NumberGroupedSonications':1,
+                        'PauseBetweenGroupedSonications':0.0}
+        
+                    AllDC_PRF_Duration.append(entry)
+                    
+                    
+                    C=BenchmarkDomain(PPW=PPW)
+                    C.CreateBenchmark2(BenchMarkMaterialWater=MATERIALS['Water'],
+                                    BenchMarkMaterial1=MATERIALS['Brain'],
+                                    BenchMarkMaterial2=MATERIALS['Skull'])
+                    C.SaveBenchmark(BenchmarkTestFile)
+        
+                    S=ALL_SIM(ID,
+                                    BasePath,
+                                    T1W,
+                                    ComputingDevice,
+                                    Frequency,
+                                    PPW,
+                                    TX,
+                                    zLengthBeyonFocalPointWhenNarrow,
+                                    BaseIsppa,
+                                    AllDC_PRF_Duration,
+                                    BenchmarkTestFile)
+                    S.RUN_ALL_DOMAIN_GENERATION()
+                    S.RUN_ALL_TUS(bForceRecalc=True)
+                    resfiles=S.RUN_ALL_THERMAL(bForceNoAbsorptionSkullScalp=False)
+                    shutil.move(resfiles['Test'][0],fullname)
+
+                
+    def AnalysisBenchMark(self,AdjustedIsspa=60,benchtype=2,PPW=6):
+
+        XlsInput = self.XlsInput
+
+        shortnames={}
+        shortnames['SoS']='$c'
+        shortnames['Density']='$\\rho'
+        shortnames['Attenuation']='$\\alpha' 	
+        shortnames['Thermal Conductivity']='$\\kappa'
+        shortnames['Specific Heat']='$C'
+        shortnames['Perfusion']='$\\omega'
+        shortnames['Absorption']='$\\beta'
+
+        def RCoeff(Temperature):
+            R = np.ones(Temperature.shape)*0.25
+            R[Temperature>=43]=0.5
+            return R
+        df=pd.read_excel(XlsInput).ffill(axis=0)
+
+        mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
+
+        df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
+
+        #we convert attenuation and absorption from dB to Neper
+        for k in df.index.unique('TissueType'):
+            df.loc[(k,'Attenuation'),'Value']=df.loc[k,'Attenuation']['Value'].values*100/(20*np.log10(np.exp(1)))
+            if k=='Skull':
+                df.loc[(k,'Absorption'),'Value']=df.loc[k,'Absorption']['Value'].values*100/(20*np.log10(np.exp(1)))
+        
+        bBaseLineDone=False
+
+        FinalData={'Type':[],
+                'Max. Intensity Brain':[],
+                # 'Intensity Target':[],
+                'Max. Temperature Brain':[],
+                'Max. Temperature Skull':[],
+                'Max. Temperature Target':[],
+                'MI':[],
+                'Thermal Dose Brain':[],
+                'Thermal Dose Skull':[]}
+                #   'Thermal Dose Target':[]}
+
+        def mb():
+            return {'Property':[],
+                    'High':[],
+                    'Low':[]}
+        OrgData={'Max. Intensity Brain':mb(),
+                # 'Intensity Target':mb(),
+                'Max. Temperature Brain':mb(),
+                'Max. Temperature Skull':mb(),
+                'Max. Temperature Target':mb(),
+                'MI':mb(),
+                'Thermal Dose Brain':mb(),
+                'Thermal Dose Skull':mb()}
+                #   'Thermal Dose Target':mb()}
+
+        FocusZLoc=np.sqrt(64**2-32**2)
+        
+        
+        # for prop in df.index.unique('Property'):
+        if benchtype==1:
+            types=['Brain']
+        else:
+            types=['Brain','Skull']
+        for TissueType in types:
+            for prop in shortnames:
+                for case in df.index.unique('Classifier'):
+                    if case =='Reference':
+                        fname = f'Bench{benchtype}_Reference'
+                    else:
+                        if benchtype==1:
+                            fname = f'Bench{benchtype}_{prop}_'
+                        else:
+                            fname = f'Bench{benchtype}_{TissueType}_{prop}_'
+                    if case =='Reference' and bBaseLineDone:
+                        continue
+                    if case !='Reference':
+                        fname += case
+                    stype=fname.split(f'Bench{benchtype}_')[1].replace('_',' ')
+                    fname+='.h5'
+                    # print(fname)
+                    if case =='Reference' and not bBaseLineDone:
+                        bBaseLineDone=True
+
+                    fullname=os.path.join(self.BasesDir,f'Benchmark{benchtype}_{self.InFix}_{PPW}PPW',fname)
+                    DataThermal=ReadFromH5py(fullname)
+        
+                    zv=DataThermal['z_vec'].copy()
+                    zv-=zv.min()
+                    ZFocInd=np.argmin(np.abs(zv-FocusZLoc))
+                    focxy=DataThermal['p_map'].shape[0]//2
+                    # print('ZFocInd',ZFocInd)
+                    
+                    SelIsppa=AdjustedIsspa*DataThermal['RatioLosses']
+                    IsppaRatio=SelIsppa/DataThermal['Isppa']
+                    BaselineTemperature=DataThermal['BaselineTemperature']
+                    AdjustedTemp=((DataThermal['TemperaturePoints']-BaselineTemperature)*IsppaRatio+BaselineTemperature)
+                    DoseUpdate=np.trapezoid(RCoeff(AdjustedTemp)**(43.0-AdjustedTemp),dx=DataThermal['dt'],axis=1)/60
+        
+                    MTB=DataThermal['TI']*IsppaRatio+BaselineTemperature
+                    
+                    #assert(np.isclose(MTB,AdjustedTemp[0].max()))
+        
+                    if benchtype==2:
+                        MTCCEM=DoseUpdate[1]
+                        SelBrain=np.isin(DataThermal['MaterialMap'],[2])
+                        MTC=DataThermal['TIC']*IsppaRatio+BaselineTemperature
+                    else:
+                        MTC=np.nan
+                        MTCCEM=np.nan
+                        SelBrain=np.isin(DataThermal['MaterialMap'],[1])
+                    MTBCEM=DoseUpdate[0]
+
+                    Loc=DataThermal['TargetLocation'] #target location
+
+                    #This is temperature at target or at the plane if multipoint
+                
+                    
+                    DensityMap=DataThermal['MaterialList']['Density'][DataThermal['MaterialMap']]
+                    SoSMap=    DataThermal['MaterialList']['SoS'][DataThermal['MaterialMap']]
+                    ImpedanceMap=DensityMap*SoSMap
+                    IntensityMap=DataThermal['p_map']**2/2/ImpedanceMap/1e4
+
+        
+                    IntensityMap*=IsppaRatio
+                    
+                    LocMax=np.array(np.where(DataThermal['p_map']==DataThermal['p_map'][SelBrain].max())).flatten()
+                    ImpedanceLocMax= ImpedanceMap[LocMax[0],LocMax[1],LocMax[2]]
+                    
+                    assert(np.isclose(SelIsppa,IntensityMap[LocMax[0],LocMax[1],LocMax[2]]))
+
+                    MTT=(DataThermal['TempEndFUS'][LocMax[0],LocMax[1],LocMax[2]]-BaselineTemperature)*IsppaRatio+BaselineTemperature
+                    if benchtype==2:
+                        MTTCEM=DoseUpdate[3] if len(DoseUpdate)==4 else DoseUpdate[1]
+                    else:
+                        MTTCEM=DoseUpdate[0]
+                    
+                    MI=np.sqrt(SelIsppa*1e4*ImpedanceLocMax*2)/1e6/np.sqrt(0.5)
+                    FinalData['Type']+=[stype]
+                    FinalData['Max. Intensity Brain']+=[SelIsppa]
+                    FinalData['Max. Temperature Brain']+=[MTB-BaselineTemperature]
+                    FinalData['Max. Temperature Skull']+=[MTC-BaselineTemperature]
+                    FinalData['Max. Temperature Target']+=[MTT-BaselineTemperature]
+                    FinalData['MI']+=[MI]
+                    FinalData['Thermal Dose Brain']+=[MTBCEM]
+                    FinalData['Thermal Dose Skull']+=[MTCCEM]
+        
+                    if case =='Reference':
+                        continue
+        
+                    if ' HIGH' in stype:
+                        for k in OrgData:
+                            OrgData[k]['Property']+=[shortnames[prop]+f'_{TissueType.lower()[0]}$']
+                        sk='High'
+                    else:
+                        sk='Low'
+                    OrgData['Max. Intensity Brain'][sk]+=[SelIsppa]
+                    OrgData['Max. Temperature Brain'][sk]+=[MTB-BaselineTemperature]
+                    OrgData['Max. Temperature Skull'][sk]+=[MTC-BaselineTemperature]
+                    OrgData['Max. Temperature Target'][sk]+=[MTT-BaselineTemperature]
+                    OrgData['MI'][sk]+=[MI]
+                    OrgData['Thermal Dose Brain'][sk]+=[MTBCEM]
+                    OrgData['Thermal Dose Skull'][sk]+=[MTCCEM]
+
+        return FinalData,OrgData
+
+    def GenerateReportsBenchmark(self,PPW=6,benchtype=2):
+        matplotlib.use("Agg")
+        
+        infix=self.InFix
+
+        Fb2,Ob2=self.AnalysisBenchMark(PPW=PPW,benchtype=benchtype)
+        db=pd.DataFrame.from_dict(Fb2)
+        if benchtype==1:
+            db.drop(columns=['Max. Temperature Skull','Thermal Dose Skull'],inplace=True)
+            Ob2.pop('Max. Temperature Skull')
+            Ob2.pop('Thermal Dose Skull')
+        # db=db.set_index('Type')
+        base=db.loc[db['Type'] == 'Reference']
+
+        plt.rcParams['font.size']=16
+        if benchtype==2:
+            fig,axs=plt.subplots(2,4,figsize=(30,13))
+        else:
+            fig,axs=plt.subplots(2,3,figsize=(30/4*3,13))
+        axs=axs.flatten()
+        for k,ax in zip(Ob2,axs):
+            ds=pd.DataFrame.from_dict(Ob2[k])
+            ds=ds.set_index('Property')
+            bottoms = ds["Low"]
+            heights = ds["High"] - ds["Low"]
             
-                
-                DensityMap=DataThermal['MaterialList']['Density'][DataThermal['MaterialMap']]
-                SoSMap=    DataThermal['MaterialList']['SoS'][DataThermal['MaterialMap']]
-                ImpedanceMap=DensityMap*SoSMap
-                IntensityMap=DataThermal['p_map']**2/2/ImpedanceMap/1e4
+            
+            hbars=ax.bar(ds.index, heights, bottom=bottoms, color=np.array([162,33,21])/255, edgecolor="black")
+            for lp in range(len(hbars.patches)//2):
+                hbars.patches[lp].set_color([0.5,0.5,0.5])
+            # ax.set_xticklabels(ax.get_xticklabels(), rotation=65, ha="right")
+            plt.setp(ax.get_xticklabels(), rotation=65, ha="right")
 
-    
-                IntensityMap*=IsppaRatio
-                
-                LocMax=np.array(np.where(DataThermal['p_map']==DataThermal['p_map'][SelBrain].max())).flatten()
-                ImpedanceLocMax= ImpedanceMap[LocMax[0],LocMax[1],LocMax[2]]
-                
-                assert(np.isclose(SelIsppa,IntensityMap[LocMax[0],LocMax[1],LocMax[2]]))
+            ax.plot(ax.get_xlim(),[base[k],base[k]],'b:',linewidth=3,label='Reference')
+            if 'Intensity' in k:
+                print(k,'ratio Reference/Low, Reference/High, \n',np.array(base[k])[0],ds["Low"],'\n',ds["High"])
+            if 'Intensity' in k:
+                ax.set_ylabel('W/cm$^2$',fontsize=20)
+            elif 'Temperature' in k:
+                ax.set_ylabel('$^{\\circ}$C',fontsize=20)
+                if 'Brain' in k:
+                    ax.set_ylim(0,1.4)
+            elif 'Dose' in k:
+                ax.set_ylabel('CEM43',fontsize=20)
+            ax.set_ylim(0,ax.get_ylim()[1]*1.1)
+            ax.tick_params(axis='x', labelsize=20)
+            ax.set_title(k,fontsize=24)
 
-                MTT=(DataThermal['TempEndFUS'][LocMax[0],LocMax[1],LocMax[2]]-BaselineTemperature)*IsppaRatio+BaselineTemperature
-                if benchtype==2:
-                    MTTCEM=DoseUpdate[3] if len(DoseUpdate)==4 else DoseUpdate[1]
-                else:
-                    MTTCEM=DoseUpdate[0]
-                
-                MI=np.sqrt(SelIsppa*1e4*ImpedanceLocMax*2)/1e6/np.sqrt(0.5)
-                FinalData['Type']+=[stype]
-                FinalData['Max. Intensity Brain']+=[SelIsppa]
-                FinalData['Max. Temperature Brain']+=[MTB-BaselineTemperature]
-                FinalData['Max. Temperature Skull']+=[MTC-BaselineTemperature]
-                FinalData['Max. Temperature Target']+=[MTT-BaselineTemperature]
-                FinalData['MI']+=[MI]
-                FinalData['Thermal Dose Brain']+=[MTBCEM]
-                FinalData['Thermal Dose Skull']+=[MTCCEM]
-    
-                if case =='Reference':
-                    continue
-    
-                if ' HIGH' in stype:
-                    for k in OrgData:
-                        OrgData[k]['Property']+=[shortnames[prop]+f'_{TissueType.lower()[0]}$']
-                    sk='High'
-                else:
-                    sk='Low'
-                OrgData['Max. Intensity Brain'][sk]+=[SelIsppa]
-                OrgData['Max. Temperature Brain'][sk]+=[MTB-BaselineTemperature]
-                OrgData['Max. Temperature Skull'][sk]+=[MTC-BaselineTemperature]
-                OrgData['Max. Temperature Target'][sk]+=[MTT-BaselineTemperature]
-                OrgData['MI'][sk]+=[MI]
-                OrgData['Thermal Dose Brain'][sk]+=[MTBCEM]
-                OrgData['Thermal Dose Skull'][sk]+=[MTCCEM]
-
-    return FinalData,OrgData
-
-def GenerateReportsBenchmark(PPW=6,infix='Oct 28 2026',benchtype=2):
-    Fb2,Ob2=AnalysisBenchMark(PPW=PPW,benchtype=benchtype)
-    db=pd.DataFrame.from_dict(Fb2)
-    if benchtype==1:
-        db.drop(columns=['Max. Temperature Skull','Thermal Dose Skull'],inplace=True)
-        Ob2.pop('Max. Temperature Skull')
-        Ob2.pop('Thermal Dose Skull')
-    # db=db.set_index('Type')
-    base=db.loc[db['Type'] == 'Reference']
-
-    plt.rcParams['font.size']=16
-    if benchtype==2:
-        fig,axs=plt.subplots(2,4,figsize=(30,13))
-    else:
-        fig,axs=plt.subplots(2,3,figsize=(30/4*3,13))
-    axs=axs.flatten()
-    for k,ax in zip(Ob2,axs):
-        ds=pd.DataFrame.from_dict(Ob2[k])
-        ds=ds.set_index('Property')
-        bottoms = ds["Low"]
-        heights = ds["High"] - ds["Low"]
-        
-        
-        hbars=ax.bar(ds.index, heights, bottom=bottoms, color=np.array([162,33,21])/255, edgecolor="black")
-        for lp in range(len(hbars.patches)//2):
-            hbars.patches[lp].set_color([0.5,0.5,0.5])
-        ax.set_xticklabels(ax.get_xticklabels(), rotation=65, ha="right")
-
-        ax.plot(ax.get_xlim(),[base[k],base[k]],'b:',linewidth=3,label='Reference')
-        if 'Intensity' in k:
-            print(k,'ratio Reference/Low, Reference/High, \n',np.array(base[k])[0],ds["Low"],'\n',ds["High"])
-        if 'Intensity' in k:
-            ax.set_ylabel('W/cm$^2$',fontsize=20)
-        elif 'Temperature' in k:
-            ax.set_ylabel('$^{\\circ}$C',fontsize=20)
-            if 'Brain' in k:
-                ax.set_ylim(0,1.4)
-        elif 'Dose' in k:
-            ax.set_ylabel('CEM43',fontsize=20)
-        ax.set_ylim(0,ax.get_ylim()[1]*1.1)
-        ax.tick_params(axis='x', labelsize=20)
-        ax.set_title(k,fontsize=24)
-
-    #last ax is hidden
-    handles, labels = ax.get_legend_handles_labels()
-    axs[-1].set_visible(False)
-    fig.suptitle(f'Benchmark {benchtype} ',fontsize=18,y=0.99,weight='bold')
-    plt.tight_layout()
-    fig.savefig(f'BabelBrain_Benchmark{benchtype}-{PPW}PPW-{infix}.png',dpi=300,bbox_inches='tight')
-    fig.savefig(f'BabelBrain_Benchmark{benchtype}-{PPW}PPW-{infix}.pdf',bbox_inches='tight')
-    fig.savefig(f'BabelBrain_Benchmark{benchtype}-{PPW}PPW-{infix}.svg',bbox_inches='tight')
-    db.set_index(['Type']).sort_index().to_excel(f'Benchmark{benchtype}-{infix}-{PPW}PPW.xlsx')
-    db.set_index(['Type']).sort_index().to_csv(f'Benchmark{benchtype}-{infix}-{PPW}PPW.csv')
+        #last ax is hidden
+        handles, labels = ax.get_legend_handles_labels()
+        axs[-1].set_visible(False)
+        fig.suptitle(f'Benchmark {benchtype} ',fontsize=18,y=0.99,weight='bold')
+        plt.tight_layout()
+        outfname= os.path.join(self.BasesDir,f'BabelBrain_Benchmark{benchtype}-{PPW}PPW-{infix}')
+        fig.savefig(f'{outfname}.png',dpi=300,bbox_inches='tight')
+        fig.savefig(f'{outfname}.pdf',bbox_inches='tight')
+        fig.savefig(f'{outfname}.svg',bbox_inches='tight')
+        db.set_index(['Type']).sort_index().to_excel(f'{outfname}.xlsx')
+        db.set_index(['Type']).sort_index().to_csv(f'{outfname}.csv')
