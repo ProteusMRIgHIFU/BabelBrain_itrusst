@@ -42,9 +42,17 @@ import matplotlib.pyplot as plt
 import shutil
 
 # ## Additions to path
-# We add the paths to BabelBrain (see babelbrain_path.py for how the clone is located)
-import babelbrain_path
-BABELBRAIN_DIR = babelbrain_path.setup()
+# BabelBrain (pinned to v0.8.9) is a git submodule in ./BabelBrain. The repository root
+# (BabelBrain.*, TranscranialModeling, ThermalModeling) and the inner BabelBrain/
+# folder (Utils, GPUFunctions, ...) must be go first on sys.path.
+BABELBRAIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'BabelBrain')
+if not os.path.isfile(os.path.join(BABELBRAIN_DIR, 'BabelBrain', 'CalculateMaskProcess.py')):
+    raise ImportError(f'BabelBrain code not found in {BABELBRAIN_DIR}.\n'
+                      'Clone this repository with "git clone --recursive", or run\n'
+                      '"git submodule update --init --recursive" inside it.')
+for _p in (os.path.join(BABELBRAIN_DIR, 'BabelBrain'), BABELBRAIN_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from BabelBrain.CalculateMaskProcess import CalculateMaskProcess
 from TranscranialModeling.babel_integration.babel_integration_helpers import GetSmallestSOS
