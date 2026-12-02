@@ -1,7 +1,7 @@
+PropertiesVersion: '0.2.2' # ITRUSST tissue properties version (https://github.com/ITRUSST/itrusst_properties/tags)
 BasesDir: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks'
-XlsInput: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/TablePropertiesSimulationsV5.xlsx'
 TempDataOutDir: '/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/OutputDir'
 InFix: 'Oct28_2026'
 ComputingDevice: 'M3'
 COMPUTING_BACKEND: 3  #1 for CUDA, 2 for OpenCL, 3 for Metal
-Frequency: 500.0e3
+Frequency: 500.0e+3 # Hz; with exponent, YAML needs the sign (e+3) to read it as a number

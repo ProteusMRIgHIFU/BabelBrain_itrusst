@@ -18,7 +18,12 @@ Date: Nov 30, 2026
 * Activate environment
 * Run Benchmark with `python RUN_BENCH_BABELBRAIN.py Input.yaml`
 
+## Tissue properties
+The LOW, reference and HIGH tissue properties tested in the benchmarks come from the [ITRUSST tissue properties repository](https://github.com/ITRUSST/itrusst_properties) (`literature_web/data/bounds.csv`). The input YAML must state which version to run with `PropertiesVersion` (e.g. `'0.2.2'`); the file is downloaded from that [release tag](https://github.com/ITRUSST/itrusst_properties/tags), so a given version always uses the same values. Versions older than 0.2.2 use a different file format and are not supported.
+
+To run without internet access, download `bounds.csv` for the desired version and add `PropertiesSource: '/path/to/bounds.csv'` to the YAML; the file must still contain the version given in `PropertiesVersion`.
+
 ## Execution
 Total execution should take a couple of hours max. (using a Apple M3 Max as reference)
 
-In the `BaseDir` directory, CSV/Excel and plot files will be generated using the `InFix` as identifier.
+In the `BaseDir` directory, CSV/Excel and plot files will be generated using the `InFix` and the properties version as identifiers. A copy of the tissue properties used is saved there as `TissueProperties_v<version>.csv`.

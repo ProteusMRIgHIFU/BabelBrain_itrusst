@@ -26,7 +26,7 @@ benchmark map.
 Workflow per tested property value (see ``BENCHMARKS``):
     ``BenchmarkDomain`` -> ``BENCH_INPUT.h5`` -> ``ALL_SIM`` (placeholder mask ->
     acoustic -> thermal) -> thermal ``.h5`` moved to
-    ``<BasesDir>/Benchmark<N>_<InFix>_<PPW>PPW/``
+    ``<BasesDir>/Benchmark<N>_<InFix>_v<version>_<PPW>PPW/``
 then ``BENCHMARKS.GenerateReportsBenchmark`` builds the tornado-style plots and tables.
 '''
 import numpy as np
@@ -938,23 +938,144 @@ class BenchmarkDomain(object):
                'TestType':self.TestType}
         SaveToH5py(BData,fname)
 
+#: Tissue property bounds from the ITRUSST properties repository. Each release is
+#: tagged (v0.2.2, ...), and bounds.csv in a tag only holds that release's values.
+ITRUSST_BOUNDS_URL = ('https://raw.githubusercontent.com/ITRUSST/itrusst_properties/'
+                      'v{version}/literature_web/data/bounds.csv')
+
+#: Translation from the ITRUSST CSV vocabulary to the names used by the
+#: benchmark code (the same as the original spreadsheet).
+_CSV_TISSUES = {'water':'Water', 'brain':'Brain', 'skull':'Skull'}
+_CSV_PROPERTIES = {'density':'Density',
+                   'sound_speed':'SoS',
+                   'attenuation':'Attenuation',
+                   'absorption':'Absorption',
+                   'specific_heat':'Specific Heat',
+                   'thermal_conductivity':'Thermal Conductivity',
+                   'perfusion':'Perfusion'}
+_CSV_BOUNDS = {'reference':'Reference', 'uniform':'Reference', 'low':'LOW', 'high':'HIGH'}
+
+#: Units the benchmark code expects, per property (with per-tissue exceptions).
+#: Any other unit in the CSV is an error, because the value would be used with
+#: the wrong scale.
+_CSV_UNITS = {'density':'kg/m3',
+              'sound_speed':'m/s',
+              'attenuation':'dB/cm @0.5 MHz',
+              'absorption':'dB/cm @0.5 MHz',
+              'specific_heat':'J/kg/K',
+              'thermal_conductivity':'W/m/K',
+              'perfusion':'mL/min/kg'}
+_CSV_UNITS_EXCEPTIONS = {('brain','absorption'):'fraction'}
+
+
+def LoadTissueProperties(Version, Source=None, SaveCopyTo=None):
+    '''
+    Load one version of the ITRUSST tissue property bounds as the benchmark table.
+
+    By default the file is downloaded from the GitHub tag ``v<Version>`` of
+    https://github.com/ITRUSST/itrusst_properties
+    (``literature_web/data/bounds.csv``), so a given version always gives the
+    same values. The CSV vocabulary is translated to the names used by the rest
+    of this module (see ``_CSV_TISSUES``, ``_CSV_PROPERTIES``, ``_CSV_BOUNDS``),
+    with water's ``uniform`` values treated as ``Reference``. Values are returned
+    in the CSV units: attenuation and skull/water absorption in dB/cm, brain
+    absorption as a fraction of attenuation. The dB/cm to Np/m conversion happens
+    in the ``BENCHMARKS`` methods.
+
+    Parameters
+    ----------
+    Version : str
+        Property release to use, e.g. ``'0.2.2'``. Versions before 0.2.2 use an
+        older CSV format (no units, brain absorption in dB/cm) and are rejected.
+    Source : str, optional
+        Local path or URL of a ``bounds.csv`` to use instead of the GitHub tag
+        (e.g. for offline runs). It must contain ``Version``.
+    SaveCopyTo : str, optional
+        If given, the CSV rows used are saved to this path, as a record of the
+        exact inputs of a run.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One ``Value`` column indexed by (``TissueType``, ``Property``,
+        ``Classifier``), sorted.
+
+    Raises
+    ------
+    ValueError
+        If the file does not contain ``Version``, has unexpected tissues,
+        properties, bounds or units, or is missing a value.
+    '''
+    Version=str(Version).lstrip('v')
+    if Source is None:
+        Source=ITRUSST_BOUNDS_URL.format(version=Version)
+    print('Loading tissue properties version',Version,'from',Source)
+    try:
+        raw=pd.read_csv(Source,dtype={'version':str})
+    except Exception as e:
+        raise ValueError(f'Could not read tissue properties from {Source}. '
+                         f'Check that version {Version} exists '
+                         '(see https://github.com/ITRUSST/itrusst_properties/tags).') from e
+
+    for c in ['version','tissue','property','bound','value','unit']:
+        if c not in raw.columns:
+            raise ValueError(f'Column "{c}" not found in {Source}. '
+                             'Only tissue property versions 0.2.2 or newer are supported.')
+
+    sel=raw[raw['version']==Version].copy()
+    if len(sel)==0:
+        raise ValueError(f'Version {Version} not found in {Source} '
+                         f'(it has: {", ".join(sorted(raw["version"].unique()))})')
+
+    for col,vocab in [('tissue',_CSV_TISSUES),('property',_CSV_PROPERTIES),('bound',_CSV_BOUNDS)]:
+        unknown=set(sel[col])-set(vocab)
+        if unknown:
+            raise ValueError(f'Unexpected {col} values in {Source}: {sorted(unknown)}')
+
+    for _,r in sel.iterrows():
+        expected=_CSV_UNITS_EXCEPTIONS.get((r['tissue'],r['property']),_CSV_UNITS[r['property']])
+        if r['unit']!=expected:
+            raise ValueError(f'Unit of {r["tissue"]} {r["property"]} is "{r["unit"]}", expected "{expected}"')
+
+    df=pd.DataFrame({'TissueType':sel['tissue'].map(_CSV_TISSUES),
+                     'Property':sel['property'].map(_CSV_PROPERTIES),
+                     'Classifier':sel['bound'].map(_CSV_BOUNDS),
+                     'Value':sel['value'].astype(float)})
+    df=df.set_index(['TissueType','Property','Classifier']).sort_index()
+
+    if df.index.duplicated().any():
+        raise ValueError(f'Duplicated entries in {Source}: {list(df.index[df.index.duplicated()])}')
+    for t in _CSV_TISSUES.values():
+        bounds=['Reference'] if t=='Water' else ['Reference','LOW','HIGH']
+        for p in _CSV_PROPERTIES.values():
+            for b in bounds:
+                if (t,p,b) not in df.index:
+                    raise ValueError(f'Missing value for {t} {p} {b} in {Source}')
+
+    if SaveCopyTo is not None:
+        sel.to_csv(SaveCopyTo,index=False)
+    return df
+
+
 class BENCHMARKS(object):
     '''
     One-at-a-time sensitivity analysis of BabelBrain outputs to tissue properties.
 
-    Reads the property table (``XlsInput``) and, for each property and each
-    classifier (``Reference``/``LOW``/``HIGH``), builds a benchmark domain where
-    only that one value differs from the reference. It then runs BabelBrain Steps
-    2 and 3 on it and stores one thermal ``.h5`` per case. Finished cases are
-    skipped, so an interrupted run can be resumed.
+    Loads one version of the ITRUSST tissue property bounds
+    (``LoadTissueProperties``) and, for each property and each classifier
+    (``Reference``/``LOW``/``HIGH``), builds a benchmark domain where only that one
+    value differs from the reference. It then runs BabelBrain Steps 2 and 3 on it
+    and stores one thermal ``.h5`` per case. Finished cases are skipped, so an
+    interrupted run can be resumed. Result folders and reports include the
+    property version, so results from different versions never mix.
 
-    Expected spreadsheet columns: ``TissueType`` (``Water``/``Brain``/``Skull``),
-    ``Property`` (``Density``, ``SoS``, ``Attenuation``, ``Absorption``,
-    ``Specific Heat``, ``Thermal Conductivity``, ``Perfusion``), ``Classifier`` and
-    ``Value``. Blank cells are forward-filled. Attenuation is given in dB/cm and
-    converted to Np/m. Absorption is a fraction (a.u.) for brain and dB/cm for
-    skull; skull absorption is converted to a fraction of skull attenuation, since
-    BabelBrain expects a fraction.
+    Property table: ``TissueType`` (``Water``/``Brain``/``Skull``), ``Property``
+    (``Density``, ``SoS``, ``Attenuation``, ``Absorption``, ``Specific Heat``,
+    ``Thermal Conductivity``, ``Perfusion``), ``Classifier`` and ``Value``.
+    Attenuation is given in dB/cm and converted to Np/m. Absorption is a fraction
+    for brain and dB/cm for skull; skull absorption is converted to a fraction of
+    skull attenuation, since BabelBrain expects a fraction. A copy of the CSV rows
+    used is saved as ``<BasesDir>/TissueProperties_v<version>.csv``.
 
     Every case uses a 64 mm aperture, 64 mm focal length single-element transducer,
     an Isppa of 5 W/cm^2, and one 80 s on / 80 s off sonication at 10% duty cycle
@@ -962,11 +1083,14 @@ class BENCHMARKS(object):
 
     Parameters
     ----------
+    PropertiesVersion : str
+        ITRUSST tissue property version to run, e.g. ``'0.2.2'``.
     BasesDir : str
         Root folder for ``BENCH_INPUT.h5``, the per-benchmark result folders
-        (``Benchmark<N>_<InFix>_<PPW>PPW``) and the reports.
-    XlsInput : str
-        Property table (.xlsx).
+        (``Benchmark<N>_<InFix>_v<version>_<PPW>PPW``) and the reports.
+    PropertiesSource : str, optional
+        Local path or URL of a ``bounds.csv`` to use instead of the GitHub tag of
+        ``PropertiesVersion`` (e.g. for offline runs).
     TempDataOutDir : str
         Working folder for BabelBrain's intermediate files.
     InFix : str
@@ -979,21 +1103,33 @@ class BENCHMARKS(object):
         Frequency in Hz. ``AnalysisBenchMark`` assumes 500 kHz.
     '''
     def __init__(self,
-                 BasesDir='/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks',
-                 XlsInput='/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/TablePropertiesSimulationsV5.xlsx',
-                 TempDataOutDir='/Users/spichardo/Library/CloudStorage/OneDrive-UniversityofCalgary/GDrive/Ac Properties KBP/Benchmarks/OutputDir',
-                 InFix='Oct28_2026',
+                 PropertiesVersion,
+                 BasesDir,
+                 TempDataOutDir,
+                 InFix,
+                 PropertiesSource=None,
                  ComputingDevice='M3',
-                 COMPUTING_BACKEND=3 , #1 for CUDA, 2 for OpenCL, 3 for Metal
+                 COMPUTING_BACKEND=3 , #1 for CUDA, 2 for OpenCL, 3 for Metal, 4 for MLX
                  Frequency=500e3,
                  ):
         self.BasesDir=BasesDir
-        self.XlsInput=XlsInput
+        self.PropertiesVersion=str(PropertiesVersion).lstrip('v')
+        os.makedirs(BasesDir,exist_ok=True)
+        # loaded once here, so a wrong version or a bad file fails before any simulation
+        self.TissueProperties=LoadTissueProperties(self.PropertiesVersion,
+                                                   Source=PropertiesSource,
+                                                   SaveCopyTo=os.path.join(BasesDir,
+                                                        f'TissueProperties_v{self.PropertiesVersion}.csv'))
         self.TempDataOutDir=TempDataOutDir
         self.InFix=InFix
         self.ComputingDevice=ComputingDevice
         self.COMPUTING_BACKEND=COMPUTING_BACKEND
         self.Frequency=Frequency
+
+    def ResultsDir(self,benchtype,PPW):
+        '''Folder with the thermal results of one benchmark type and PPW.'''
+        return os.path.join(self.BasesDir,
+                            f'Benchmark{benchtype}_{self.InFix}_v{self.PropertiesVersion}_{PPW}PPW')
 
     def RunCombinationBenchMark1(self,PPW=6):
         '''
@@ -1002,7 +1138,7 @@ class BENCHMARKS(object):
         Builds one ``CreateBenchmark1`` domain per (Property, Classifier). Water
         and brain start at their ``Reference`` values and only the tested brain
         property is changed. The reference case runs once. Results go to
-        ``<BasesDir>/Benchmark1_<InFix>_<PPW>PPW/Bench1_<Property>_<Classifier>.h5``
+        ``<BasesDir>/Benchmark1_<InFix>_v<version>_<PPW>PPW/Bench1_<Property>_<Classifier>.h5``
         (``Bench1_Reference.h5`` for the baseline). Cases whose file already exists
         are skipped.
 
@@ -1011,7 +1147,6 @@ class BENCHMARKS(object):
         PPW : int
             Points per wavelength (6 or 9).
         '''
-        XlsInput = self.XlsInput
         BasePath = self.TempDataOutDir
         ID ='Test'
     
@@ -1019,9 +1154,7 @@ class BENCHMARKS(object):
         COMPUTING_BACKEND=self.COMPUTING_BACKEND
         BenchmarkTestFile=os.path.join(self.BasesDir,'BENCH_INPUT.h5')
 
-        df=pd.read_excel(XlsInput).ffill(axis=0)
-        mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
-        df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
+        df=self.TissueProperties.copy()
 
         #we convert attenuation from dB to Neper
         for k in df.index.unique('TissueType'):
@@ -1073,7 +1206,7 @@ class BENCHMARKS(object):
                 if case =='Reference' and not bBaseLineDone:
                     bBaseLineDone=True
 
-                FinalOutDir=os.path.join(self.BasesDir,f'Benchmark1_{self.InFix}_{PPW}PPW')
+                FinalOutDir=self.ResultsDir(1,PPW)
                 os.makedirs(FinalOutDir,exist_ok=True)
 
                 fullname = os.path.join(FinalOutDir,fname)
@@ -1135,7 +1268,7 @@ class BENCHMARKS(object):
         BabelBrain as a fraction of skull attenuation, so changing skull attenuation
         also recalculates that fraction to keep the absorption coefficient (Np/m)
         constant. A ``ValueError`` is raised if the fraction is above 1. Results go
-        to ``<BasesDir>/Benchmark2_<InFix>_<PPW>PPW/Bench2_<Tissue>_<Property>_<Classifier>.h5``
+        to ``<BasesDir>/Benchmark2_<InFix>_v<version>_<PPW>PPW/Bench2_<Tissue>_<Property>_<Classifier>.h5``
         (``Bench2_Reference.h5`` for the baseline). Cases whose file already exists
         are skipped.
 
@@ -1144,18 +1277,14 @@ class BENCHMARKS(object):
         PPW : int
             Points per wavelength (6 or 9).
         '''
-        XlsInput = self.XlsInput
         BasePath = self.TempDataOutDir
         ID ='Test'
     
         ComputingDevice=self.ComputingDevice
+        COMPUTING_BACKEND=self.COMPUTING_BACKEND
         BenchmarkTestFile=os.path.join(self.BasesDir,'BENCH_INPUT.h5')
-        
-        df=pd.read_excel(XlsInput).ffill(axis=0)
 
-        mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
-
-        df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
+        df=self.TissueProperties.copy()
 
         #we convert attenuation and absorption from dB to Neper
         for k in df.index.unique('TissueType'):
@@ -1240,7 +1369,7 @@ class BENCHMARKS(object):
                     if case =='Reference' and not bBaseLineDone:
                         bBaseLineDone=True
 
-                    FinalOutDir=os.path.join(self.BasesDir,f'Benchmark2_{self.InFix}_{PPW}PPW')
+                    FinalOutDir=self.ResultsDir(2,PPW)
                     os.makedirs(FinalOutDir,exist_ok=True)
 
                     fullname = os.path.join(FinalOutDir,fname)
@@ -1278,6 +1407,7 @@ class BENCHMARKS(object):
                                     BasePath,
                                     T1W,
                                     ComputingDevice,
+                                    COMPUTING_BACKEND,
                                     Frequency,
                                     PPW,
                                     TX,
@@ -1334,7 +1464,6 @@ class BENCHMARKS(object):
             LaTeX symbols with a tissue subscript (e.g. ``$c_b$``).
         '''
 
-        XlsInput = self.XlsInput
 
         shortnames={}
         shortnames['SoS']='$c'
@@ -1349,11 +1478,7 @@ class BENCHMARKS(object):
             R = np.ones(Temperature.shape)*0.25
             R[Temperature>=43]=0.5
             return R
-        df=pd.read_excel(XlsInput).ffill(axis=0)
-
-        mux = pd.MultiIndex.from_frame(df[['TissueType','Property','Classifier']])
-
-        df=pd.DataFrame(df['Value'].values,index=mux,columns=['Value']).sort_index()
+        df=self.TissueProperties.copy()
 
         #we convert attenuation and absorption from dB to Neper
         for k in df.index.unique('TissueType'):
@@ -1416,7 +1541,7 @@ class BENCHMARKS(object):
                     if case =='Reference' and not bBaseLineDone:
                         bBaseLineDone=True
 
-                    fullname=os.path.join(self.BasesDir,f'Benchmark{benchtype}_{self.InFix}_{PPW}PPW',fname)
+                    fullname=os.path.join(self.ResultsDir(benchtype,PPW),fname)
                     DataThermal=ReadFromH5py(fullname)
         
                     zv=DataThermal['z_vec'].copy()
@@ -1505,7 +1630,7 @@ class BENCHMARKS(object):
         Calls ``AnalysisBenchMark`` and draws one panel per metric. Each tested
         property is a floating bar from its LOW to its HIGH result, and the
         reference value is a dotted line. Skull metrics are dropped for
-        Benchmark 1. Saves ``BabelBrain_Benchmark<N>-<PPW>PPW-<InFix>`` as
+        Benchmark 1. Saves ``BabelBrain_Benchmark<N>-<PPW>PPW-<InFix>-v<version>`` as
         ``.png``, ``.pdf``, ``.svg`` (figure) and ``.xlsx``, ``.csv`` (all cases)
         in ``BasesDir``. Switches matplotlib to the non-interactive ``Agg``
         backend, so it can run headless.
@@ -1562,7 +1687,7 @@ class BENCHMARKS(object):
         axs[-1].set_visible(False)
         fig.suptitle(f'Benchmark {benchtype} ',fontsize=18,y=0.99,weight='bold')
         plt.tight_layout()
-        outfname= os.path.join(self.BasesDir,f'BabelBrain_Benchmark{benchtype}-{PPW}PPW-{infix}')
+        outfname= os.path.join(self.BasesDir,f'BabelBrain_Benchmark{benchtype}-{PPW}PPW-{infix}-v{self.PropertiesVersion}')
         fig.savefig(f'{outfname}.png',dpi=300,bbox_inches='tight')
         fig.savefig(f'{outfname}.pdf',bbox_inches='tight')
         fig.savefig(f'{outfname}.svg',bbox_inches='tight')
